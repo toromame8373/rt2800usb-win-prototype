@@ -43,6 +43,7 @@
 #define USB_MULTI_READ    0x07
 #define USB_EEPROM_READ   0x09
 #define USB_MODE_FIRMWARE 0x08
+#define USB_MODE_AUTORUN  0x11
 
 /* CSR registers */
 #define MAC_CSR0        0x1000
@@ -53,8 +54,18 @@
 #define MAC_BSSID_DW1   0x1014
 #define BBP_CSR_CFG     0x101c
 #define RF_CSR_CFG0     0x1020
-#define H2M_MAILBOX_CSR 0x0408
-#define H2M_MAILBOX_CID 0x040c
+/* H2M mailbox block is at 0x70xx on rt2800 (Linux rt2800.h).
+ * v0.3.1 wrongly used 0x0408/0x040c (HOST_CMD_CSR area). */
+#define H2M_MAILBOX_CSR 0x7010
+#define H2M_MAILBOX_CID 0x7014
+#define H2M_MAILBOX_STATUS 0x701c
+#define H2M_INT_SRC     0x7024
+#define H2M_BBP_AGENT   0x7028
+#define HOST_CMD_CSR    0x0404
+#define MCU_BOOT_SIGNAL 0x72
+#define PBF_SYS_CTRL    0x0400
+#define WPDMA_GLO_CFG   0x0208
+#define AUTOWAKEUP_CFG  0x1208
 #define RX_FILTER_CFG   0x1400
 #define EFUSE_CTRL      0x0580
 
@@ -196,6 +207,21 @@ static int query_pipes(dev_t *dev)
             }
         }
     }
+    /* Control-transfer timeout: Linux uses 100ms for registers and
+     * 1000ms for firmware/EEPROM. WinUSB default is far longer, so
+     * a stalled vendor request surfaced only as error 121
+     * (ERROR_SEM_TIMEOUT) with no stage info. PipeId 0 is the
+     * default control pipe. Non-fatal if the policy is rejected. */
+    {
+        ULONG timeout = 1000;
+        if (WinUsb_SetPipePolicy(dev->usb, 0, PIPE_TRANSFER_TIMEOUT,
+                                 sizeof(timeout), &timeout))
+            printf("control pipe timeout set to %lu ms\n",
+                   (unsigned long)timeout);
+        else
+            print_winerr("WinUsb_SetPipePolicy(control timeout) "
+                         "(continuing with default)");
+    }
     /* Short pipe timeout so scan reads do not hang. */
     if (dev->bulk_in) {
         ULONG timeout = 120;
@@ -211,32 +237,71 @@ static int query_pipes(dev_t *dev)
 
 /* ---------- vendor requests / registers ---------- */
 
+/* One vendor request with stage diagnostics. NOTE the argument
+ * order mirrors the USB setup packet: wValue=value, wIndex=index.
+ * Linux rt2x00usb_vendor_request(dev, req, type, offset, value, ...)
+ * passes usb_control_msg(..., value, offset, ...), i.e. the mode
+ * goes in wValue and the register offset in wIndex. v0.3.1 swapped
+ * them for USB_DEVICE_MODE (wValue=0, wIndex=8), which the device
+ * does not answer as a firmware-start request.
+ * Retries mirror Linux (usb_control_msg retried until timeout);
+ * after a timeout the control pipe is reset before retrying. */
+static int vendor_ex(dev_t *dev, int in, UCHAR req, USHORT value,
+                     USHORT index, void *buf, ULONG len,
+                     int attempts, const char *label)
+{
+    int attempt;
+    for (attempt = 1; attempt <= attempts; attempt++) {
+        WINUSB_SETUP_PACKET setup;
+        ULONG done = 0;
+        DWORD start = GetTickCount();
+        setup.RequestType = (UCHAR)((in ? 0x80 : 0x00) | 0x40);
+        setup.Request = req;
+        setup.Value = value;
+        setup.Index = index;
+        setup.Length = (USHORT)len;
+        if (WinUsb_ControlTransfer(dev->usb, setup, buf, len,
+                                   &done, NULL))
+            return (int)done;
+        {
+            DWORD e = GetLastError();
+            fprintf(stderr,
+                    "[diag] %s: vendor req=0x%02x dir=%s "
+                    "wValue=0x%04x wIndex=0x%04x len=%lu "
+                    "attempt %d/%d failed error %lu after %lu ms\n",
+                    label ? label : "vendor", req, in ? "IN" : "OUT",
+                    value, index, (unsigned long)len,
+                    attempt, attempts, (unsigned long)e,
+                    (unsigned long)(GetTickCount() - start));
+            if (attempt < attempts) {
+                if (e == ERROR_SEM_TIMEOUT)
+                    WinUsb_ResetPipe(dev->usb, 0);
+                Sleep(10);
+            }
+        }
+    }
+    return -1;
+}
+
 static int vendor(dev_t *dev, int in, UCHAR req, USHORT value,
                   USHORT index, void *buf, ULONG len)
 {
-    WINUSB_SETUP_PACKET setup;
-    ULONG done = 0;
-    setup.RequestType = (UCHAR)((in ? 0x80 : 0x00) | 0x40); /* vendor, device */
-    setup.Request = req;
-    setup.Value = value;
-    setup.Index = index;
-    setup.Length = (USHORT)len;
-    if (!WinUsb_ControlTransfer(dev->usb, setup, buf, len, &done, NULL)) {
-        print_winerr("WinUsb_ControlTransfer");
-        return -1;
-    }
-    return (int)done;
+    return vendor_ex(dev, in, req, value, index, buf, len, 3, NULL);
 }
 
+/* rt2800 register access uses USB_MULTI_READ/WRITE (Linux
+ * rt2x00usb_register_read/write), not SINGLE_READ/WRITE (rt73-era).
+ * SINGLE_READ happened to answer for MAC_CSR0 on the real device,
+ * which masked this until firmware load. */
 static int reg_read(dev_t *dev, USHORT addr, uint32_t *val)
 {
-    return vendor(dev, 1, USB_SINGLE_READ, 0, addr, val, 4) == 4 ? 0 : -1;
+    return vendor(dev, 1, USB_MULTI_READ, 0, addr, val, 4) == 4 ? 0 : -1;
 }
 static int reg_write(dev_t *dev, USHORT addr, uint32_t val)
 {
     /* A short control transfer must not be treated as success:
      * the register would hold a partial / stale value. */
-    return vendor(dev, 0, USB_SINGLE_WRITE, 0, addr, &val, 4) == 4 ? 0 : -1;
+    return vendor(dev, 0, USB_MULTI_WRITE, 0, addr, &val, 4) == 4 ? 0 : -1;
 }
 static int reg_update(dev_t *dev, USHORT addr, uint32_t mask, uint32_t val)
 {
@@ -391,15 +456,41 @@ static uint8_t *find_firmware(const char *explicit_path, size_t *len,
     return NULL;
 }
 
+static int disable_wpdma(dev_t *dev)
+{
+    uint32_t reg;
+    if (reg_read(dev, WPDMA_GLO_CFG, &reg) != 0)
+        return -1;
+    reg &= ~(0x01u | 0x02u | 0x04u | 0x08u); /* TX/RX DMA + busy */
+    reg |= 0x40u;                            /* TX_WRITEBACK_DONE */
+    return reg_write(dev, WPDMA_GLO_CFG, reg);
+}
+
+/* Firmware sequence follows Linux rt2800_load_firmware() +
+ * rt2800usb_write_firmware():
+ *   AUTOWAKEUP_CFG=0, wait CSR ready, disable WPDMA,
+ *   autorun detect (DEVICE_MODE IN wValue=0x11); if not autorun,
+ *   MULTI_WRITE image in 64-byte chunks to 0x3000,
+ *   MAILBOX_CID=~0, MAILBOX_STATUS=~0,
+ *   DEVICE_MODE OUT wValue=USB_MODE_FIRMWARE(8) wIndex=0,
+ *   sleep 10ms, MAILBOX_CSR=0, wait PBF ready, disable WPDMA,
+ *   BBP_AGENT=0, MAILBOX_CSR=0, INT_SRC=0, MCU_BOOT_SIGNAL. */
 static int load_firmware(dev_t *dev, const uint8_t *fw, size_t fw_len)
 {
     size_t off = 0, len = 0, done = 0;
-    uint32_t reg = 0;
-    int i;
+    uint32_t reg = 0, fw_mode = 0;
+    int i, autorun = 0;
+    DWORD t0 = GetTickCount();
     if (rt2870_fw_slice(dev->chipset, fw_len, &off, &len) != 0) {
         fprintf(stderr, "firmware size %zu not usable for chipset "
                         "0x%04x (need rt2870.bin 8192 bytes)\n",
                 fw_len, dev->chipset);
+        return -1;
+    }
+    printf("[diag] fw: chipset=0x%04x slice off=%zu len=%zu base=0x%x\n",
+           dev->chipset, off, len, RT2870_FW_IMAGE_BASE);
+    if (reg_write(dev, AUTOWAKEUP_CFG, 0) != 0) {
+        fprintf(stderr, "[diag] fw: AUTOWAKEUP_CFG write failed\n");
         return -1;
     }
     for (i = 0; i < 100; i++) {
@@ -413,26 +504,96 @@ static int load_firmware(dev_t *dev, const uint8_t *fw, size_t fw_len)
                         "not uploading firmware\n", reg);
         return -1;
     }
-    while (done < len) {
-        ULONG chunk = (ULONG)((len - done > 64) ? 64 : (len - done));
-        if (vendor(dev, 0, USB_MULTI_WRITE, 0,
-                   (USHORT)(RT2870_FW_IMAGE_BASE + done),
-                   (void *)(fw + off + done), chunk) != (int)chunk) {
-            fprintf(stderr, "firmware write failed or short at %zu\n", done);
-            return -1;
-        }
-        done += chunk;
+    printf("[diag] fw: MAC_CSR0=0x%08x ready\n", reg);
+    if (disable_wpdma(dev) != 0) {
+        fprintf(stderr, "[diag] fw: disable WPDMA failed\n");
+        return -1;
     }
-    if (reg_write(dev, H2M_MAILBOX_CID, 0xffffffff) != 0)
+    if (vendor_ex(dev, 1, USB_DEVICE_MODE, USB_MODE_AUTORUN, 0,
+                  &fw_mode, 4, 3, "fw autorun-detect") == 4) {
+        autorun = ((fw_mode & 0x3) == 2);
+        printf("[diag] fw: autorun detect fw_mode=0x%08x autorun=%d\n",
+               fw_mode, autorun);
+    } else {
+        fprintf(stderr, "[diag] fw: autorun detect failed; "
+                        "continuing with upload\n");
+    }
+    if (!autorun) {
+        while (done < len) {
+            ULONG chunk = (ULONG)((len - done > 64) ? 64 : (len - done));
+            if (vendor_ex(dev, 0, USB_MULTI_WRITE, 0,
+                          (USHORT)(RT2870_FW_IMAGE_BASE + done),
+                          (void *)(fw + off + done), chunk,
+                          3, "fw multiwrite") != (int)chunk) {
+                fprintf(stderr, "firmware write failed or short "
+                                "at %zu/%zu\n", done, len);
+                return -1;
+            }
+            done += chunk;
+            if (done % 1024 == 0 || done == len)
+                printf("[diag] fw: wrote %zu/%zu bytes (%lu ms)\n",
+                       done, len,
+                       (unsigned long)(GetTickCount() - t0));
+        }
+    } else {
+        printf("firmware loading not required - NIC in AutoRun mode\n");
+    }
+    if (reg_write(dev, H2M_MAILBOX_CID, 0xffffffff) != 0 ||
+        reg_write(dev, H2M_MAILBOX_STATUS, 0xffffffff) != 0) {
+        fprintf(stderr, "[diag] fw: mailbox CID/STATUS write failed\n");
         return -1;
-    if (vendor(dev, 0, USB_DEVICE_MODE, 0, USB_MODE_FIRMWARE,
-               NULL, 0) != 0)
+    }
+    if (vendor_ex(dev, 0, USB_DEVICE_MODE, USB_MODE_FIRMWARE, 0,
+                  NULL, 0, 3, "fw device-mode") != 0) {
+        fprintf(stderr, "[diag] fw: DEVICE_MODE(FIRMWARE) failed\n");
         return -1;
+    }
     Sleep(10);
     if (reg_write(dev, H2M_MAILBOX_CSR, 0) != 0)
         return -1;
-    printf("firmware loaded (%zu bytes at 0x%x), MCU started\n",
-           len, RT2870_FW_IMAGE_BASE);
+    for (i = 0; i < 100; i++) {
+        if (reg_read(dev, PBF_SYS_CTRL, &reg) == 0 && (reg & 0x80))
+            break;
+        Sleep(1);
+    }
+    if (i == 100) {
+        fprintf(stderr, "[diag] fw: PBF_SYS_CTRL not ready "
+                        "(0x%08x)\n", reg);
+        return -1;
+    }
+    printf("[diag] fw: PBF_SYS_CTRL=0x%08x ready\n", reg);
+    if (disable_wpdma(dev) != 0 ||
+        reg_write(dev, H2M_BBP_AGENT, 0) != 0 ||
+        reg_write(dev, H2M_MAILBOX_CSR, 0) != 0 ||
+        reg_write(dev, H2M_INT_SRC, 0) != 0) {
+        fprintf(stderr, "[diag] fw: post-load mailbox init failed\n");
+        return -1;
+    }
+    /* MCU_BOOT_SIGNAL via mailbox: wait OWNER==0, claim it, then
+     * write the command to HOST_CMD_CSR. Non-fatal if the MCU
+     * never releases the mailbox (log and continue to radio init,
+     * which will surface any real problem). */
+    for (i = 0; i < 100; i++) {
+        if (reg_read(dev, H2M_MAILBOX_CSR, &reg) == 0 &&
+            (reg & 0xff000000u) == 0)
+            break;
+        Sleep(1);
+    }
+    if (i < 100) {
+        reg = (reg & 0x00ffffffu) | 0x01000000u; /* OWNER=1 */
+        if (reg_write(dev, H2M_MAILBOX_CSR, reg) != 0 ||
+            reg_write(dev, HOST_CMD_CSR, MCU_BOOT_SIGNAL) != 0)
+            fprintf(stderr, "[diag] fw: MCU_BOOT_SIGNAL write failed\n");
+        else
+            printf("[diag] fw: MCU_BOOT_SIGNAL sent\n");
+    } else {
+        fprintf(stderr, "[diag] fw: mailbox OWNER never released "
+                        "(0x%08x); skipping MCU_BOOT_SIGNAL\n", reg);
+    }
+    Sleep(1);
+    printf("firmware loaded (%zu bytes at 0x%x), MCU started "
+           "(%lu ms)\n", len, RT2870_FW_IMAGE_BASE,
+           (unsigned long)(GetTickCount() - t0));
     return 0;
 }
 
@@ -780,7 +941,7 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.3.1 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.3.2 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
