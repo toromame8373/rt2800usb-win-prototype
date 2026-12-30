@@ -372,7 +372,7 @@ static NTSTATUS EnableRadio(DEVICE_CONTEXT *ctx)
     /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
      * RX_BULK_EN/TX_BULK_EN no frame moves over bulk pipes. */
     st = RegWrite32(ctx, USB_DMA_CFG,
-                    128 | (45u << 8) | 0x00400000 | 0x00800000 /* AGG_LIMIT: ((128*2432)/1024)-3, Linux DATA_FRAME_SIZE */);
+                    128 | (0xffu << 8) | 0x00400000 | 0x00800000);
     if (!NT_SUCCESS(st))
         return st;
     st = InitBbp(ctx);
