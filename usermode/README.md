@@ -141,3 +141,15 @@ Linux rt2800usb / rt2800lib と照合し、以下を修正:
 
 実機での再確認待ち: `.\rt2870-usermode.exe scan` の `[diag]` ログ
 (特に ch 毎 rx_frames と probe TX 結果)。
+
+## GUI 版 (rt2870-gui.exe)
+
+同じ zip に同梱。スキャン結果一覧 (ch/SSID/BSSID/セキュリティ/RSSI)
+と LED 点灯/消灯/点滅ボタン付き。
+
+1. `rt2870.bin` を exe の隣に置く。
+2. `rt2870-gui.exe` を起動し「Init (FW load)」。
+3. 「Scan」で結果一覧、「LED On/Off/Blink」で LED 制御
+   (MCU_LED、点滅は 500ms 間隔でトグル)。
+
+CLI でも `.\rt2870-usermode.exe led on|off|blink` が使えます。
