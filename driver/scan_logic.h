@@ -14,8 +14,10 @@
 typedef unsigned char uint8_t;
 typedef signed char int8_t;
 typedef unsigned short uint16_t;
-#define memcpy RtlCopyMemory
-#define memset(p, v, n) RtlFillMemory((p), (n), (v))
+typedef unsigned long long size_t;
+/* memcpy/memset are compiler intrinsics in kernel mode */
+void *memcpy(void *, const void *, size_t);
+void *memset(void *, int, size_t);
 #else
 #include <stddef.h>
 #include <stdint.h>
