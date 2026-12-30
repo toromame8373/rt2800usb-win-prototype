@@ -40,8 +40,11 @@
 #define MAC_BSSID_DW1     0x1014
 #define BBP_CSR_CFG       0x101c
 #define RF_CSR_CFG0       0x1020
-#define H2M_MAILBOX_CSR   0x0408
-#define H2M_MAILBOX_CID   0x040c
+/* rt2800 mailbox block is 0x70xx (Linux rt2800.h); 0x0408/0x040c
+ * used before were in the HOST_CMD_CSR area. */
+#define H2M_MAILBOX_CSR   0x7010
+#define H2M_MAILBOX_CID   0x7014
+#define H2M_MAILBOX_STATUS 0x701c
 #define RX_FILTER_CFG     0x1400
 #define EFUSE_CTRL        0x0580
 
@@ -95,11 +98,11 @@ static NTSTATUS VendorRequest(DEVICE_CONTEXT *ctx, BOOLEAN in, UCHAR req,
 
 static NTSTATUS RegRead32(DEVICE_CONTEXT *ctx, USHORT addr, ULONG *val)
 {
-    return VendorRequest(ctx, TRUE, USB_SINGLE_READ, 0, addr, val, 4);
+    return VendorRequest(ctx, TRUE, USB_MULTI_READ, 0, addr, val, 4);
 }
 static NTSTATUS RegWrite32(DEVICE_CONTEXT *ctx, USHORT addr, ULONG val)
 {
-    return VendorRequest(ctx, FALSE, USB_SINGLE_WRITE, 0, addr, &val, 4);
+    return VendorRequest(ctx, FALSE, USB_MULTI_WRITE, 0, addr, &val, 4);
 }
 static NTSTATUS RegUpdate32(DEVICE_CONTEXT *ctx, USHORT addr,
                             ULONG mask, ULONG val)
@@ -217,8 +220,11 @@ static NTSTATUS LoadFirmware(DEVICE_CONTEXT *ctx, const UCHAR *fw,
         done += chunk;
     }
     RegWrite32(ctx, H2M_MAILBOX_CID, 0xffffffff);
-    st = VendorRequest(ctx, FALSE, USB_DEVICE_MODE, 0,
-                       USB_MODE_FIRMWARE, NULL, 0);
+    RegWrite32(ctx, H2M_MAILBOX_STATUS, 0xffffffff);
+    /* Mode goes in wValue, wIndex=0 (Linux rt2x00usb_vendor_request_sw
+     * -> usb_control_msg(value=mode, index=offset=0)). */
+    st = VendorRequest(ctx, FALSE, USB_DEVICE_MODE,
+                       USB_MODE_FIRMWARE, 0, NULL, 0);
     if (!NT_SUCCESS(st))
         return st;
     DelayUs(10000);
