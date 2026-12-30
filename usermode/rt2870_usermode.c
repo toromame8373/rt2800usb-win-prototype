@@ -68,6 +68,7 @@ typedef struct {
     uint8_t eeprom[512];
     int eeprom_valid;
     int radio_ready;
+    int bulk_in_timeout_ok;
     int channel;
     char path[MAX_PATH];
 } dev_t;
@@ -132,8 +133,11 @@ static int enumerate(dev_t *dev, int open_it, int verbose)
         if (!need)
             continue;
         detail = malloc(need);
-        if (!detail)
-            break;
+        if (!detail) {
+            fprintf(stderr, "out of memory enumerating devices\n");
+            SetupDiDestroyDeviceInfoList(set);
+            return -1;
+        }
         detail->cbSize = sizeof(*detail);
         if (SetupDiGetDeviceInterfaceDetailA(set, &ifd, detail, need,
                                              NULL, NULL) &&
@@ -195,9 +199,12 @@ static int query_pipes(dev_t *dev)
     /* Short pipe timeout so scan reads do not hang. */
     if (dev->bulk_in) {
         ULONG timeout = 120;
-        WinUsb_SetPipePolicy(dev->usb, dev->bulk_in,
-                             PIPE_TRANSFER_TIMEOUT,
-                             sizeof(timeout), &timeout);
+        if (WinUsb_SetPipePolicy(dev->usb, dev->bulk_in,
+                                 PIPE_TRANSFER_TIMEOUT,
+                                 sizeof(timeout), &timeout))
+            dev->bulk_in_timeout_ok = 1;
+        else
+            print_winerr("WinUsb_SetPipePolicy(PIPE_TRANSFER_TIMEOUT)");
     }
     return 0;
 }
@@ -227,7 +234,9 @@ static int reg_read(dev_t *dev, USHORT addr, uint32_t *val)
 }
 static int reg_write(dev_t *dev, USHORT addr, uint32_t val)
 {
-    return vendor(dev, 0, USB_SINGLE_WRITE, 0, addr, &val, 4) < 0 ? -1 : 0;
+    /* A short control transfer must not be treated as success:
+     * the register would hold a partial / stale value. */
+    return vendor(dev, 0, USB_SINGLE_WRITE, 0, addr, &val, 4) == 4 ? 0 : -1;
 }
 static int reg_update(dev_t *dev, USHORT addr, uint32_t mask, uint32_t val)
 {
@@ -244,11 +253,18 @@ static int bbp_write(dev_t *dev, UCHAR reg, UCHAR val)
     for (i = 0; i < 100; i++) {
         if (reg_read(dev, BBP_CSR_CFG, &csr) != 0)
             return -1;
-        if (!(csr & 0x00020000))
+        if (!(csr & 0x00020000)) /* BBP_CSR_CFG_BUSY */
             break;
         Sleep(1);
     }
-    csr = (uint32_t)val | ((uint32_t)reg << 8) | 0x00020000 | 0x00080000;
+    if (i == 100) {
+        fprintf(stderr, "BBP busy timeout (reg %u)\n", reg);
+        return -1;
+    }
+    /* BUSY set, READ_CONTROL=0 (write). BBP_RW_MODE (0x00080000,
+     * parallel) is PCI/SoC only in Linux rt2800lib; USB parts use
+     * serial mode (bit clear). v0.3.0 wrongly set it. */
+    csr = (uint32_t)val | ((uint32_t)reg << 8) | 0x00020000;
     return reg_write(dev, BBP_CSR_CFG, csr);
 }
 
@@ -259,9 +275,13 @@ static int rf_write(dev_t *dev, uint32_t val)
     for (i = 0; i < 100; i++) {
         if (reg_read(dev, RF_CSR_CFG0, &csr) != 0)
             return -1;
-        if (!(csr & 0x80000000))
+        if (!(csr & 0x80000000)) /* RF_CSR_CFG0_BUSY */
             break;
         Sleep(1);
+    }
+    if (i == 100) {
+        fprintf(stderr, "RF busy timeout\n");
+        return -1;
     }
     return reg_write(dev, RF_CSR_CFG0, (val & 0x1fffffff) | 0x80000000);
 }
@@ -283,8 +303,11 @@ static int read_chip_eeprom(dev_t *dev)
     if (reg_read(dev, EFUSE_CTRL, &efuse) == 0 && (efuse & 0x80000000))
         printf("note: EFUSE present; EEPROM read may not work\n");
     if (vendor(dev, 1, USB_EEPROM_READ, 0, 0,
-               dev->eeprom, sizeof(dev->eeprom)) < 0)
+               dev->eeprom, sizeof(dev->eeprom)) !=
+        (int)sizeof(dev->eeprom)) {
+        fprintf(stderr, "EEPROM read failed or short\n");
         return -1;
+    }
     dev->eeprom_valid = 1;
     memcpy(dev->mac, &dev->eeprom[4], 6);
     printf("MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -300,11 +323,14 @@ static uint8_t *load_file(const char *path, size_t *len)
     FILE *f = fopen(path, "rb");
     uint8_t *buf;
     long n;
+    *len = 0;
     if (!f)
         return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 ||
+        fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
     if (n <= 0 || n > 1024 * 1024) {
         fclose(f);
         return NULL;
@@ -327,17 +353,32 @@ static uint8_t *find_firmware(const char *explicit_path, size_t *len,
 {
     char exe[MAX_PATH], cand[MAX_PATH], *slash;
     const char *paths[3];
-    int i;
-    GetModuleFileNameA(NULL, exe, sizeof(exe));
-    snprintf(cand, sizeof(cand), "%s", exe);
-    slash = strrchr(cand, '\\');
-    if (slash)
-        snprintf(slash + 1, sizeof(cand) - (size_t)(slash + 1 - cand),
-                 "rt2870.bin");
-    paths[0] = explicit_path;
-    paths[1] = cand;
-    paths[2] = "rt2870.bin";
-    for (i = 0; i < 3; i++) {
+    int i, npaths;
+    DWORD exe_len;
+    if (explicit_path) {
+        /* An explicit --fw must not silently fall back to some
+         * other firmware file when it cannot be read. */
+        uint8_t *fw = load_file(explicit_path, len);
+        if (fw)
+            snprintf(used, used_cap, "%s", explicit_path);
+        return fw;
+    }
+    cand[0] = 0;
+    exe_len = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    if (exe_len > 0 && exe_len < sizeof(exe)) {
+        snprintf(cand, sizeof(cand), "%s", exe);
+        slash = strrchr(cand, '\\');
+        if (slash)
+            snprintf(slash + 1,
+                     sizeof(cand) - (size_t)(slash + 1 - cand),
+                     "rt2870.bin");
+        else
+            cand[0] = 0;
+    }
+    paths[0] = cand[0] ? cand : NULL;
+    paths[1] = "rt2870.bin";
+    npaths = 2;
+    for (i = 0; i < npaths; i++) {
         uint8_t *fw;
         if (!paths[i])
             continue;
@@ -367,17 +408,25 @@ static int load_firmware(dev_t *dev, const uint8_t *fw, size_t fw_len)
             break;
         Sleep(1);
     }
+    if (i == 100) {
+        fprintf(stderr, "MAC_CSR0 not ready (0x%08x); "
+                        "not uploading firmware\n", reg);
+        return -1;
+    }
     while (done < len) {
         ULONG chunk = (ULONG)((len - done > 64) ? 64 : (len - done));
         if (vendor(dev, 0, USB_MULTI_WRITE, 0,
                    (USHORT)(RT2870_FW_IMAGE_BASE + done),
-                   (void *)(fw + off + done), chunk) < 0)
+                   (void *)(fw + off + done), chunk) != (int)chunk) {
+            fprintf(stderr, "firmware write failed or short at %zu\n", done);
             return -1;
+        }
         done += chunk;
     }
-    reg_write(dev, H2M_MAILBOX_CID, 0xffffffff);
+    if (reg_write(dev, H2M_MAILBOX_CID, 0xffffffff) != 0)
+        return -1;
     if (vendor(dev, 0, USB_DEVICE_MODE, 0, USB_MODE_FIRMWARE,
-               NULL, 0) < 0)
+               NULL, 0) != 0)
         return -1;
     Sleep(10);
     if (reg_write(dev, H2M_MAILBOX_CSR, 0) != 0)
@@ -463,7 +512,9 @@ static int enable_radio(dev_t *dev)
             uint16_t entry = eeprom_word(dev, w);
             if (entry == 0xffff || entry == 0x0000)
                 continue;
-            bbp_write(dev, (UCHAR)(entry >> 8), (UCHAR)(entry & 0xff));
+            if (bbp_write(dev, (UCHAR)(entry >> 8),
+                          (UCHAR)(entry & 0xff)) != 0)
+                return -1;
         }
     }
     memcpy(&dw0, dev->mac, 4);
@@ -495,7 +546,11 @@ static void record_bss(const rt2870_bss_entry *e, int rx_channel)
     int i;
     for (i = 0; i < bss_count; i++)
         if (memcmp(bss_list[i].bssid, e->bssid, 6) == 0) {
+            uint8_t old_channel = bss_list[i].channel;
             bss_list[i] = *e;
+            if (!bss_list[i].channel)
+                bss_list[i].channel = old_channel ? old_channel
+                                                  : (uint8_t)rx_channel;
             return;
         }
     if (bss_count < MAX_BSS) {
@@ -539,6 +594,15 @@ static void print_bss(void)
         char ssid[RT2870_SSID_MAX + 1];
         memcpy(ssid, e->ssid, e->ssid_len);
         ssid[e->ssid_len] = 0;
+        /* SSIDs are attacker-controlled bytes: do not let control
+         * characters / escape sequences reach the console. */
+        {
+            int j;
+            for (j = 0; j < e->ssid_len; j++)
+                if ((unsigned char)ssid[j] < 0x20 ||
+                    (unsigned char)ssid[j] == 0x7f)
+                    ssid[j] = '.';
+        }
         printf("%-4u %-33s %02x:%02x:%02x:%02x:%02x:%02x  %s%s%s%s\n",
                e->channel, e->ssid_len ? ssid : "(hidden)",
                e->bssid[0], e->bssid[1], e->bssid[2],
@@ -561,6 +625,11 @@ static int do_scan(dev_t *dev, int dwell_ms)
         fprintf(stderr, "no bulk IN pipe\n");
         return -1;
     }
+    if (!dev->bulk_in_timeout_ok) {
+        fprintf(stderr, "bulk IN timeout policy not set; "
+                        "refusing scan (reads could hang)\n");
+        return -1;
+    }
     bss_count = 0;
     for (channel = 1; channel <= 13; channel++) {
         DWORD start;
@@ -575,8 +644,15 @@ static int do_scan(dev_t *dev, int dwell_ms)
         while ((int)(GetTickCount() - start) < dwell_ms) {
             ULONG got = 0;
             if (WinUsb_ReadPipe(dev->usb, dev->bulk_in, buf,
-                                sizeof(buf), &got, NULL) && got)
-                scan_buffer(buf, got, channel);
+                                sizeof(buf), &got, NULL)) {
+                if (got)
+                    scan_buffer(buf, got, channel);
+            } else if (GetLastError() != ERROR_SEM_TIMEOUT) {
+                /* e.g. device removed: do not busy-loop for the
+                 * rest of the dwell and then report success. */
+                print_winerr("WinUsb_ReadPipe");
+                return -1;
+            }
         }
     }
     printf("\n");
@@ -609,7 +685,18 @@ typedef DWORD (WINAPI *PFN_WintunGetRunningDriverVersion)(void);
 
 static int do_wintun_check(int create)
 {
-    HMODULE dll = LoadLibraryA("wintun.dll");
+    /* Load only the copy beside this exe: a plain LoadLibraryA
+     * would also search the current directory and PATH, which is
+     * a DLL-planting risk for an admin-run command. */
+    char dll_path[MAX_PATH], *slash;
+    DWORD exe_len = GetModuleFileNameA(NULL, dll_path, sizeof(dll_path));
+    HMODULE dll = NULL;
+    if (exe_len > 0 && exe_len < sizeof(dll_path) &&
+        (slash = strrchr(dll_path, '\\')) != NULL) {
+        snprintf(slash + 1, sizeof(dll_path) - (size_t)(slash + 1 - dll_path),
+                 "wintun.dll");
+        dll = LoadLibraryA(dll_path);
+    }
     PFN_WintunCreateAdapter pCreate;
     PFN_WintunCloseAdapter pClose;
     PFN_WintunStartSession pStart;
@@ -624,7 +711,7 @@ static int do_wintun_check(int create)
     int i;
 
     if (!dll) {
-        printf("wintun.dll not found beside exe / in PATH.\n"
+        printf("wintun.dll not found beside exe.\n"
                "Get it from https://www.wintun.net/ (signed driver;\n"
                "no test-signing mode needed) and place it here.\n");
         return 1;
@@ -693,7 +780,7 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.3.0 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.3.1 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
@@ -718,10 +805,22 @@ int main(int argc, char **argv)
 
     SetConsoleOutputCP(CP_UTF8);
     for (i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--fw") == 0 && i + 1 < argc)
+        if (strcmp(argv[i], "--fw") == 0 && i + 1 < argc) {
             fw_path = argv[++i];
-        else if (strcmp(argv[i], "--dwell") == 0 && i + 1 < argc)
-            dwell = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--dwell") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            long v = strtol(argv[++i], &end, 10);
+            if (!end || *end || v < 0 || v > 10000) {
+                fprintf(stderr, "invalid --dwell (0..10000 ms)\n");
+                return 2;
+            }
+            dwell = (int)v;
+        } else {
+            fprintf(stderr, "unknown or incomplete option: %s\n",
+                    argv[i]);
+            usage();
+            return 2;
+        }
     }
     if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0) {
         usage();
