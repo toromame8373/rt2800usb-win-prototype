@@ -132,7 +132,12 @@ static NTSTATUS BbpWrite(DEVICE_CONTEXT *ctx, UCHAR reg, UCHAR val)
             break;
         DelayUs(10);
     }
-    csr = (ULONG)val | ((ULONG)reg << 8) | 0x00020000 | 0x00080000;
+    if (i == 100)
+        return STATUS_DEVICE_BUSY;
+    /* BUSY set, READ_CONTROL=0 (write). BBP_RW_MODE (0x00080000,
+     * parallel) is PCI/SoC only in Linux rt2800lib; USB parts use
+     * serial mode (bit clear). Same fix as usermode v0.3.1. */
+    csr = (ULONG)val | ((ULONG)reg << 8) | 0x00020000;
     return RegWrite32(ctx, BBP_CSR_CFG, csr);
 }
 
@@ -148,6 +153,8 @@ static NTSTATUS RfWrite(DEVICE_CONTEXT *ctx, ULONG val)
             break;
         DelayUs(10);
     }
+    if (i == 100)
+        return STATUS_DEVICE_BUSY;
     return RegWrite32(ctx, RF_CSR_CFG0, (val & 0x1fffffff) | 0x80000000);
 }
 
