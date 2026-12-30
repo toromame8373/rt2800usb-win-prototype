@@ -1,4 +1,4 @@
-# WinUSB ユーザーモード + Wintun 方式 (v0.3.4 試作)
+# WinUSB ユーザーモード + Wintun 方式 (v0.3.5 試作)
 
 カーネルドライバ (`../driver/`) はテスト署名モードが要るため、
 署名済み部品を借りる方式の試作です。
@@ -175,3 +175,20 @@ wIndex=アドレス) 自体は正しく、順序が誤っていた:
   失敗しても終了せず、RX 有効化直前にもう一度試行し、それでも
   ダメなら診断カウンタ取得のため scan を続行する。
 - カーネル側も InitMacRegisters → USB_DMA_CFG の順序に修正。
+
+## v0.3.5 修正 (実機 v0.3.4: USB_DMA_CFG stall 後、全制御転送 error 22)
+
+- halt 解除: `WinUsb_ResetPipe(0)` は bulk/interrupt パイプ用で、
+  制御パイプの halt は解除できていなかった。再試行のたびに
+  ResetPipe → 標準 `CLEAR_FEATURE(ENDPOINT_HALT)` (EP0) →
+  `WinUsb_Free`/`WinUsb_Initialize` 再オープン、と段階を上げる。
+  WinUSB にデバイスリセット API は無い (PnP 再列挙が必要)。
+- USB_DMA_CFG の値: RX_BULK_AGG_LIMIT が Linux と違っていた。
+  Linux は `((rx_limit 128 * DATA_FRAME_SIZE 2432)/1024)-3 = 45`、
+  v0.3.4 は 3840 で計算して 221 だった。45 に修正し、書き込みを
+  base フィールド → bulk 有効化ビットの2段に分けて、どちらで
+  stall するか分かるようにした。
+- ログ抑制: 失敗は再試行ごとに1行出していたのを、リクエスト
+  ごとに要約1行に変更。error 22 が続く場合は control_dead を
+  ラッチして以後の制御転送を即失敗させ、早期に終了する
+  (デバイスを挿し直して再実行)。
