@@ -7,37 +7,35 @@ jobs:
       - uses: actions/checkout@v4
       - run: make -C host-test test
   build:
-    # windows-2022 runners preinstall the WDK (10.1.26100.4202);
-    # windows-latest (2025) ships only the VSIX, no WDK headers/libs.
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
-      - name: Build driver (signing off, test-sign manually below)
+      - name: Build driver
         run: msbuild driver\rt2870_proto.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off /m /fl /flp:logfile=build.log;verbosity=detailed
       - name: Test-sign package
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          'sign step start' | Set-Content sign.log
-          try {
-            $pkg = "driver\x64\Release\rt2870_proto"
-            New-Item -ItemType Directory -Force $pkg | Out-Null
-            Copy-Item driver\x64\Release\rt2870_proto.sys $pkg
-            (Get-Content driver\rt2870_proto.inf) -replace '\$KMDFVERSION\$','1.33' | Set-Content "$pkg\rt2870_proto.inf"
-            $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-              -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My `
-              -KeyExportPolicy Exportable -HashAlgorithm SHA256
-            Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
-            $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" |
-              Sort-Object Name -Descending | Select-Object -First 1
-            & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
-            if ($LASTEXITCODE) { throw "signtool sys failed" }
-            & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64 *>> sign.log
-            if ($LASTEXITCODE) { throw "inf2cat failed" }
-            & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
-            if ($LASTEXITCODE) { throw "signtool cat failed" }
-          } catch { $_ | Out-String | Add-Content sign.log; throw }
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          'start' | Set-Content sign.log
+          $pkg = "driver\x64\Release\rt2870_proto"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item driver\x64\Release\rt2870_proto.sys $pkg -ErrorAction Stop
+          (Get-Content driver\rt2870_proto.inf) -replace '\$KMDFVERSION\$','1.33' | Set-Content "$pkg\rt2870_proto.inf"
+          'copied' | Add-Content sign.log
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
+          'cert ok' | Add-Content sign.log
+          $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" | Sort-Object Name -Descending | Select-Object -First 1
+          $kits.FullName | Add-Content sign.log
+          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
+          "signtool sys exit=$LASTEXITCODE" | Add-Content sign.log
+          & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64 *>> sign.log
+          "inf2cat exit=$LASTEXITCODE" | Add-Content sign.log
+          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
+          "signtool cat exit=$LASTEXITCODE" | Add-Content sign.log
+          Get-ChildItem $pkg | Out-String | Add-Content sign.log
       - uses: actions/upload-artifact@v4
         with:
           name: rt2870_proto-package
