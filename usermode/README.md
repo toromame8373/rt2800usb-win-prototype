@@ -1,4 +1,4 @@
-# WinUSB ユーザーモード + Wintun 方式 (v0.3.2 試作)
+# WinUSB ユーザーモード + Wintun 方式 (v0.3.3 試作)
 
 カーネルドライバ (`../driver/`) はテスト署名モードが要るため、
 署名済み部品を借りる方式の試作です。
@@ -11,10 +11,10 @@
 - USB 列挙、チップ ID、EEPROM/MAC 読み出し
 - ファームウェアロード (rt2870.bin は同梱なし、利用者が供給)
 - MAC/BBP/RF 初期化、チャネル設定
-- パッシブスキャン表示 (ビーコン解析、WPA2-PSK/WPA3-SAE/PMF 判定)
+- アクティブスキャン表示 (プローブ送信 + ビーコン/プローブ応答解析、WPA2-PSK/WPA3-SAE/PMF 判定)
 - Wintun アダプタ生成・セッションの骨格
 
-未実装: プローブ送信、接続 (MLME/SAE)、鍵、データパス転送。
+未実装: 接続 (MLME/SAE)、鍵、データパス転送。
 つまり現時点では「アダプタとして見える」ところまでで、通信はできません。
 
 ## 手順
@@ -104,3 +104,40 @@ Linux rt2800usb / rt2800lib と照合し、以下を修正:
   メールボックスアドレス、DEVICE_MODE 順序) を反映。
 
 実機での再確認待ち: `scan` で `[diag] fw:` ログがどこまで進むか。
+
+## v0.3.3 修正 (実機 scan で FW ロード成功・0 networks)
+
+実機で FW ロード成功 (MCU started, radio enabled) したが scan は
+0 networks だった。Linux `rt2800usb_enable_radio()` +
+`rt2800_enable_radio()` と照合し、以下を修正:
+
+- **USB_DMA_CFG (0x02a0) を書いていなかった**: RX_BULK_EN /
+  TX_BULK_EN が立たないと bulk パイプへフレームが流れない。
+  集約 (aggregation) は Linux 同様 OFF、timeout 128。
+- **WPDMA TX/RX DMA が無効のままだった**: FW ロード時に止めた
+  DMA を再有効化していなかった。MAC TX 有効化 → WPDMA 有効化 →
+  MAC RX 有効化の Linux 順序にした。
+- **init_registers 相当がほぼ無かった**: DEVICE_MODE(RESET)、
+  基本レート、BCN/BKOFF、TX_SW_CFG、TX_LINK/TIMEOUT/RTY、MAX_LEN、
+  PBF、保護設定、XIFS、US_CYC_CNT、フォールバック表などを追加
+  (WCID/IVEIV/ビーコン表クリアはスキャン用途では省略)。
+- **RX フィルタ**: DROP_NOT_TO_ME が立っていたため、監視用
+  フィルタ (broadcast/multicast/自分宛て以外も受信) に変更。
+- **BBP 初期値**: 実機 revision 0x0103 (>= RT2860D) 用の
+  BBP69=0x16 / 73=0x12 / 84=0x19 に分岐。アンテナチェーン設定
+  (BBP1/BBP3、RF2 アンテナビット、EEPROM NIC_CONF0 由来) と
+  チャネル毎 BBP 調整 (62/63/64/75/82/86) を追加。
+- **MCU_WAKEUP** を radio 有効化前に送信。
+- **RX レイアウト修正**: RT2860 の RXWI は 16 バイトなので
+  802.11 フレームは offset 20 (従来 28 前提 + 探索だった)。
+  RXINFO の pkt_len / RXWI の MPDU 長で正規解析し、集約転送も
+  フレーム単位で辿る。RSSI は RXWI から概算表示用に取得。
+- **プローブ送信実装**: TXINFO+TXWI+probe request を AC_VO
+  (先頭 bulk-OUT) へ各チャネル2回送信。`--no-probe` で無効化。
+- **診断ログ**: チャネル毎 rx_frames/rx_bytes/timeouts/bad、
+  最初の RX フレーム情報、RX_STA_CNT を `[diag]` で表示。
+- カーネル側にも USB_DMA_CFG / WPDMA 有効化 / RX フィルタ /
+  BBP revision 分岐を反映。
+
+実機での再確認待ち: `.\rt2870-usermode.exe scan` の `[diag]` ログ
+(特に ch 毎 rx_frames と probe TX 結果)。
