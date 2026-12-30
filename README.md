@@ -155,3 +155,8 @@ pnputil /add-driver rt2870_proto.inf /install
 メモリ整合性 (HVCI) 有効環境ではテスト署名ドライバが弾かれる場合がある。
 配布用にはEV証明書+Partner Center attestation署名が別途必要で、
 無料の公開署名サービスは無い。
+
+CI実測 (2026-12-30): GitHub Actions run 52684199339 成功。
+.sysビルド、テスト署名、Inf2Cat (x86 bin配下) による.cat生成、
+カタログ署名まで通り、artifactに sys/inf/cat/cer が揃った。
+実機インストール・ロード・スキャンは未実施。
