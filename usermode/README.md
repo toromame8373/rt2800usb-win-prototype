@@ -1,4 +1,4 @@
-# WinUSB ユーザーモード + Wintun 方式 (v0.3.3 試作)
+# WinUSB ユーザーモード + Wintun 方式 (v0.3.4 試作)
 
 カーネルドライバ (`../driver/`) はテスト署名モードが要るため、
 署名済み部品を借りる方式の試作です。
@@ -153,3 +153,25 @@ Linux rt2800usb / rt2800lib と照合し、以下を修正:
    (MCU_LED、点滅は 500ms 間隔でトグル)。
 
 CLI でも `.\rt2870-usermode.exe led on|off|blink` が使えます。
+
+## v0.3.4 修正 (実機 scan で USB_DMA_CFG 書き込みが error 31→22)
+
+FW ロードと MCU_WAKEUP (0x31) の直後、USB_DMA_CFG (0x02a0) への
+USB_MULTI_WRITE が error 31 (stall) → error 22 で終了した。
+Linux 照合の結果、書き込み方式 (MULTI_WRITE、wValue=0、
+wIndex=アドレス) 自体は正しく、順序が誤っていた:
+
+- Linux は probe 時に init_registers (DEVICE_MODE RESET 含む) を
+  済ませてから enable_radio で USB_DMA_CFG を書く。v0.3.3 は
+  USB_DMA_CFG を先に書いていた。順序を入れ替え、書く前に
+  wait_wpdma_ready (WPDMA_GLO_CFG busy 待ち) も追加。
+- MCU_WAKEUP は Linux では PCI 専用 (rt2800pci STATE_AWAKE)。
+  rt2800usb は RADIO_ON で直接 enable_radio へ行くため送信を削除。
+- stall した制御パイプはリセットしないと halt のままで、再試行が
+  全て error 22 になる。v0.3.3 はタイムアウト時しかリセットして
+  いなかったため、全エラーでリセットしてから再試行するよう修正
+  (Linux usb_control_msg は内部で halt を解除する)。
+- USB_DMA_CFG は旧値読み出し・書き込み・読み戻しを `[diag]` 表示。
+  失敗しても終了せず、RX 有効化直前にもう一度試行し、それでも
+  ダメなら診断カウンタ取得のため scan を続行する。
+- カーネル側も InitMacRegisters → USB_DMA_CFG の順序に修正。
