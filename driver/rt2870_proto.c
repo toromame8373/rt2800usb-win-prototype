@@ -18,6 +18,7 @@
 #include <wdfusb.h>
 #include <netadaptercx.h>
 #include <wificx.h>
+#include <dot11wificxintf.h>
 #include "../host-test/fw_slice.h"
 #include "scan_logic.h"
 
