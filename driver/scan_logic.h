@@ -200,4 +200,103 @@ static inline size_t rt2870_build_probe_req(uint8_t *buf, size_t cap,
     return pos;
 }
 
+/* ---- USB TX/RX descriptor framing (rt2800usb) ----
+ * TX bulk-OUT packet: | TXINFO(4) | TXWI(16) | 802.11 frame | pad |
+ * USB end pad(4) |  (Linux rt2800usb_write_tx_desc /
+ * rt2800usb_get_tx_data_len / rt2800_write_tx_data).
+ * RX bulk-IN packet:  | RXINFO(4) | RXWI(16) | 802.11 frame | pad |
+ * RXD(4) | USB pad |  (Linux rt2800usb_fill_rxdone). RXWI size is
+ * 4 words on RT2860 (rt2800_get_txwi_rxwi_size), so the 802.11
+ * frame starts at offset 20, not 28. */
+#define RT2870_TXINFO_SIZE 4
+#define RT2870_TXWI_SIZE   16
+#define RT2870_RXINFO_SIZE 4
+#define RT2870_RXWI_SIZE   16
+#define RT2870_RX_FRAME_OFFSET (RT2870_RXINFO_SIZE + RT2870_RXWI_SIZE)
+
+static inline void rt2870_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static inline uint32_t rt2870_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Wrap an 802.11 management frame for bulk-OUT on the AC_VO queue
+ * (first bulk-OUT endpoint). CCK 1 Mbit/s (PHYMODE=0, MCS=0), no ACK
+ * expected (broadcast), hardware sequence generation (NSEQ), WCID
+ * 0xff (no station / no encryption). Returns total packet length
+ * including pads, or 0 if the buffer is too small. */
+static inline size_t rt2870_build_tx_packet(uint8_t *buf, size_t cap,
+                                            const uint8_t *frame,
+                                            size_t frame_len)
+{
+    size_t body = RT2870_TXINFO_SIZE + RT2870_TXWI_SIZE + frame_len;
+    size_t padded = (body + 3) & ~(size_t)3;
+    size_t total = padded + 4; /* USB end pad */
+    uint32_t txinfo, txwi1;
+    if (!buf || !frame || cap < total || frame_len > 0x0fff)
+        return 0;
+    memset(buf, 0, total);
+    /* TXINFO_W0: USB_DMA_TX_PKT_LEN (0xffff) = padded - TXINFO,
+     * WIV (0x01000000), QSEL=2 (0x06000000, EDCA queue). */
+    txinfo = (uint32_t)(padded - RT2870_TXINFO_SIZE) |
+             0x01000000u | (2u << 25);
+    rt2870_put_le32(buf, txinfo);
+    /* TXWI word0: MCS=0, PHYMODE=0 (CCK). */
+    rt2870_put_le32(buf + 4, 0);
+    /* TXWI word1: NSEQ (0x2), WCID 0xff (0xff00),
+     * MPDU_TOTAL_BYTE_COUNT (0x0fff0000), PACKETID_QUEUE=0 (AC_VO),
+     * PACKETID_ENTRY=1 (0xc0000000). */
+    txwi1 = 0x00000002u | (0xffu << 8) |
+            ((uint32_t)frame_len << 16) | (1u << 30);
+    rt2870_put_le32(buf + 8, txwi1);
+    /* TXWI words 2/3 (IV/EIV) stay zero. */
+    memcpy(buf + RT2870_TXINFO_SIZE + RT2870_TXWI_SIZE, frame, frame_len);
+    return total;
+}
+
+typedef struct {
+    const uint8_t *frame;   /* 802.11 frame inside the RX packet */
+    size_t frame_len;       /* MPDU byte count (may include FCS) */
+    size_t consumed;        /* bytes this RX packet occupies */
+    uint16_t pkt_len;       /* RXINFO USB_DMA_RX_PKT_LEN */
+    uint8_t rssi_raw;       /* RXWI W2 RSSI0 (AGC value, 0=invalid) */
+} rt2870_rx_frame;
+
+/* Parse one RX bulk-IN packet. Returns 0 on success. consumed lets
+ * the caller walk aggregated transfers frame by frame. */
+static inline int rt2870_parse_rx_packet(const uint8_t *buf, size_t len,
+                                         rt2870_rx_frame *out)
+{
+    uint32_t rxinfo, rxwi0, rxwi2;
+    size_t pkt_len, mpdu, avail;
+    if (!buf || !out || len < RT2870_RX_FRAME_OFFSET + 4)
+        return -1;
+    rxinfo = rt2870_get_le32(buf);
+    pkt_len = rxinfo & 0xffff; /* RXINFO_W0_USB_DMA_RX_PKT_LEN */
+    /* pkt_len covers RXWI + frame + pad; RXD(4) follows it. */
+    if (pkt_len < RT2870_RXWI_SIZE + 10 || pkt_len > 3840)
+        return -1;
+    if (RT2870_RXINFO_SIZE + pkt_len > len)
+        return -1;
+    rxwi0 = rt2870_get_le32(buf + RT2870_RXINFO_SIZE);
+    rxwi2 = rt2870_get_le32(buf + RT2870_RXINFO_SIZE + 8);
+    mpdu = (rxwi0 >> 16) & 0x0fff; /* RXWI_W0_MPDU_TOTAL_BYTE_COUNT */
+    avail = pkt_len - RT2870_RXWI_SIZE;
+    if (mpdu == 0 || mpdu > avail)
+        mpdu = avail;
+    out->frame = buf + RT2870_RX_FRAME_OFFSET;
+    out->frame_len = mpdu;
+    out->pkt_len = (uint16_t)pkt_len;
+    out->rssi_raw = (uint8_t)(rxwi2 & 0xff);
+    out->consumed = (RT2870_RXINFO_SIZE + pkt_len + 4 + 3) & ~(size_t)3;
+    if (out->consumed > len)
+        out->consumed = len;
+    return 0;
+}
+
 #endif /* RT2870_SCAN_LOGIC_H */
