@@ -22,12 +22,18 @@
 #define IDC_LIST   1006
 #define IDC_LOG    1007
 #define IDC_STATUS 1008
+#define IDC_PASSWORD 1009
+#define IDC_CONNECT 1010
+#define IDC_DISCONNECT 1011
+#define IDC_PWLABEL 1012
 #define WM_APP_LOG (WM_APP + 1)
 #define WM_APP_DONE (WM_APP + 2)
 #define TIMER_BLINK 1
 
 static HWND g_hwnd, g_list, g_log, g_status;
 static HWND g_btn_init, g_btn_scan, g_btn_on, g_btn_off, g_btn_blink;
+static HWND g_password, g_btn_connect, g_btn_disconnect;
+static int g_connected;
 static dev_t g_dev;
 static int g_initialized;
 static int g_busy;
@@ -46,6 +52,8 @@ static void update_buttons(void)
     EnableWindow(g_btn_on, !g_busy && g_initialized);
     EnableWindow(g_btn_off, !g_busy && g_initialized);
     EnableWindow(g_btn_blink, !g_busy && g_initialized);
+    EnableWindow(g_btn_connect, !g_busy && g_initialized && !g_connected);
+    EnableWindow(g_btn_disconnect, g_connected);
     SetWindowTextA(g_btn_blink, g_blinking ? "LED Blink Stop"
                                            : "LED Blink");
 }
@@ -150,7 +158,11 @@ static void fill_list(void)
     }
 }
 
-typedef struct { int job; } job_t; /* 1=init, 2=scan */
+typedef struct {
+    int job; /* 1=init, 2=scan, 3=connect */
+    rt2870_bss_entry bss;
+    char password[128];
+} job_t;
 
 static DWORD WINAPI worker_thread(LPVOID param)
 {
@@ -158,8 +170,13 @@ static DWORD WINAPI worker_thread(LPVOID param)
     int rc;
     if (job->job == 1)
         rc = gui_init_device();
-    else
+    else if (job->job == 2)
         rc = do_scan(&g_dev, 300, 1);
+    else {
+        g_connected = 1;
+        rc = do_connect_bss(&g_dev, &job->bss, job->password, 0, 0);
+        g_connected = 0;
+    }
     PostMessageA(g_hwnd, WM_APP_DONE, (WPARAM)job->job, (LPARAM)rc);
     free(job);
     return 0;
@@ -173,7 +190,30 @@ static void start_job(int job)
     j->job = job;
     g_busy = 1;
     update_buttons();
-    set_status(job == 1 ? "Initializing..." : "Scanning...");
+    set_status(job == 1 ? "Initializing..." :
+               job == 2 ? "Scanning..." : "Connecting...");
+    CloseHandle(CreateThread(NULL, 0, worker_thread, j, 0, NULL));
+}
+
+static void start_connect(void)
+{
+    int sel = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
+    job_t *j;
+    if (sel < 0 || sel >= bss_count) {
+        set_status("Select a network in the list first (Scan).");
+        return;
+    }
+    j = calloc(1, sizeof(*j));
+    if (!j)
+        return;
+    j->job = 3;
+    j->bss = bss_list[sel];
+    GetWindowTextA(g_password, j->password, sizeof(j->password));
+    g_connect_stop = 0;
+    g_connected = 1;
+    g_busy = 1;
+    update_buttons();
+    set_status("Connecting...");
     CloseHandle(CreateThread(NULL, 0, worker_thread, j, 0, NULL));
 }
 
@@ -205,14 +245,27 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
         g_btn_blink = CreateWindowA("BUTTON", "LED Blink",
             WS_CHILD | WS_VISIBLE, 440, 10, 110, 30, hwnd,
             (HMENU)IDC_LED_BLINK, NULL, NULL);
+        CreateWindowA("STATIC", "Password:",
+            WS_CHILD | WS_VISIBLE, 10, 52, 70, 20, hwnd,
+            (HMENU)IDC_PWLABEL, NULL, NULL);
+        g_password = CreateWindowA("EDIT", "",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_PASSWORD |
+            ES_AUTOHSCROLL,
+            85, 50, 220, 24, hwnd, (HMENU)IDC_PASSWORD, NULL, NULL);
+        g_btn_connect = CreateWindowA("BUTTON", "Connect",
+            WS_CHILD | WS_VISIBLE, 315, 50, 90, 24, hwnd,
+            (HMENU)IDC_CONNECT, NULL, NULL);
+        g_btn_disconnect = CreateWindowA("BUTTON", "Disconnect",
+            WS_CHILD | WS_VISIBLE, 415, 50, 100, 24, hwnd,
+            (HMENU)IDC_DISCONNECT, NULL, NULL);
         g_status = CreateWindowA("STATIC",
             "Place rt2870.bin beside exe, bind device to WinUSB, "
             "then Init.",
-            WS_CHILD | WS_VISIBLE, 10, 48, 640, 20, hwnd,
+            WS_CHILD | WS_VISIBLE, 10, 80, 640, 20, hwnd,
             (HMENU)IDC_STATUS, NULL, NULL);
         g_list = CreateWindowA(WC_LISTVIEWA, "",
             WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL,
-            10, 72, 640, 220, hwnd, (HMENU)IDC_LIST, NULL, NULL);
+            10, 104, 640, 200, hwnd, (HMENU)IDC_LIST, NULL, NULL);
         ListView_SetExtendedListViewStyle(g_list,
             LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
         for (i = 0; i < sizeof(cols) / sizeof(cols[0]); i++) {
@@ -225,7 +278,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
         g_log = CreateWindowA("EDIT", "",
             WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
             ES_READONLY | ES_AUTOVSCROLL,
-            10, 300, 640, 180, hwnd, (HMENU)IDC_LOG, NULL, NULL);
+            10, 312, 640, 180, hwnd, (HMENU)IDC_LOG, NULL, NULL);
         update_buttons();
         return 0;
     }
@@ -236,6 +289,16 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
             break;
         case IDC_SCAN:
             start_job(2);
+            break;
+        case IDC_CONNECT:
+            g_blinking = 0;
+            KillTimer(hwnd, TIMER_BLINK);
+            start_connect();
+            update_buttons();
+            break;
+        case IDC_DISCONNECT:
+            g_connect_stop = 1;
+            set_status("Disconnecting...");
             break;
         case IDC_LED_ON:
             g_blinking = 0;
@@ -284,6 +347,9 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
             g_initialized = (rc == 0);
             set_status(rc == 0 ? "Initialized. Ready to scan / LED."
                                : "Init failed. See log.");
+        } else if (job == 3) {
+            set_status(rc == 0 ? "Disconnected (was connected)."
+                               : "Connect failed. See log.");
         } else {
             fill_list();
             {
@@ -318,13 +384,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassA(&wc);
     g_hwnd = CreateWindowA("Rt2870Gui",
-        "RT2870 WinUSB GUI v0.3.5",
+        "RT2870 WinUSB GUI v0.4.0",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
-        680, 530, NULL, NULL, inst, NULL);
+        680, 545, NULL, NULL, inst, NULL);
     if (!g_hwnd)
         return 1;
     redirect_stdio_to_log();
-    printf("rt2870-gui v0.3.5\n");
+    printf("rt2870-gui v0.4.0\n");
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
