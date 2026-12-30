@@ -23,8 +23,11 @@
  * never written and WPDMA TX/RX DMA stayed disabled after firmware
  * load, so no frame could move over bulk pipes. v0.3.3 follows the
  * Linux rt2800usb_enable_radio() + rt2800_enable_radio() sequence:
- * MCU_WAKEUP, USB_DMA_CFG, init_registers, BBP/RF init, antenna
- * config, WPDMA enable, then MAC TX/RX enable.
+ * init_registers, USB_DMA_CFG, BBP/RF init, antenna config,
+ * WPDMA enable, then MAC TX/RX enable. v0.3.4: USB_DMA_CFG must
+ * come after init_registers/DEVICE_MODE RESET (v0.3.3 wrote it
+ * first after a PCI-only MCU_WAKEUP and the device stalled it),
+ * and a stalled control pipe is reset before any retry.
  * Register sequences follow the kernel prototype in ../driver and
  * Linux rt2800usb/rt2800lib (GPL-2.0-or-later).
  */
@@ -330,8 +333,11 @@ static int vendor_ex(dev_t *dev, int in, UCHAR req, USHORT value,
                     attempt, attempts, (unsigned long)e,
                     (unsigned long)(GetTickCount() - start));
             if (attempt < attempts) {
-                if (e == ERROR_SEM_TIMEOUT)
-                    WinUsb_ResetPipe(dev->usb, 0);
+                /* A stalled control pipe stays halted until reset:
+                 * v0.3.3 retried a stall (error 31) without clearing
+                 * it and every retry failed with error 22. Linux
+                 * usb_control_msg clears the halt internally. */
+                WinUsb_ResetPipe(dev->usb, 0);
                 Sleep(10);
             }
         }
@@ -983,6 +989,30 @@ static int config_ant(dev_t *dev)
     return 0;
 }
 
+/* USB_DMA_CFG (0x02a0) via USB_MULTI_WRITE, wValue=0/wIndex=addr,
+ * exactly as Linux rt2x00usb_register_write(). Read old value and
+ * read back for diag so a stall is distinguishable from a silently
+ * ignored write. Returns 1 on success. */
+static int write_usb_dma_cfg(dev_t *dev, const char *stage)
+{
+    uint32_t old = 0, reg, back = 0;
+    reg = 128 | (((128u * 3840u / 1024u) - 3u) & 0xff) << 8 |
+          0x00400000u /* RX_BULK_EN */ | 0x00800000u /* TX_BULK_EN */;
+    if (reg_read(dev, USB_DMA_CFG, &old) == 0)
+        printf("[diag] USB_DMA_CFG old=0x%08x (%s)\n", old, stage);
+    else
+        fprintf(stderr, "[diag] USB_DMA_CFG read failed (%s)\n", stage);
+    if (reg_write(dev, USB_DMA_CFG, reg) != 0)
+        return 0;
+    if (reg_read(dev, USB_DMA_CFG, &back) == 0)
+        printf("[diag] USB_DMA_CFG=0x%08x readback=0x%08x (%s)\n",
+               reg, back, stage);
+    else
+        printf("[diag] USB_DMA_CFG=0x%08x written, readback failed (%s)\n",
+               reg, stage);
+    return 1;
+}
+
 static int enable_radio(dev_t *dev)
 {
     /* rt2800_init_bbp_28xx; revision >= RT2860D (0x0101) values
@@ -998,28 +1028,34 @@ static int enable_radio(dev_t *dev)
         { 103, 0x00 }, { 105, 0x05 }, { 106, 0x35 },
     };
     size_t i;
-    uint32_t dw0, dw1, reg;
-    int tries;
+    uint32_t dw0, dw1, reg = 0;
+    int tries, usb_dma_ok = 0;
 
-    /* STATE_RADIO_ON: wake MCU first (rt2800usb_set_device_state). */
-    mcu_request(dev, MCU_WAKEUP, 0xff, 0, 2);
-    Sleep(1);
-
-    /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
-     * RX_BULK_EN/TX_BULK_EN no frame moves over the bulk pipes;
-     * this was missing in v0.3.2 (0 networks). Aggregation off,
-     * timeout 128, limit from Linux formula with rx limit 128 and
-     * AGGREGATION_SIZE 3840: (128*3840/1024)-3 = 477 -> field is
-     * 8 bits, Linux value truncates in hardware field; use 0xff
-     * cap via field write below by masking to 8 bits. */
-    reg = 128 | (((128u * 3840u / 1024u) - 3u) & 0xff) << 8 |
-          0x00400000u /* RX_BULK_EN */ | 0x00800000u /* TX_BULK_EN */;
-    if (reg_write(dev, USB_DMA_CFG, reg) != 0)
-        return -1;
-    printf("[diag] USB_DMA_CFG=0x%08x\n", reg);
-
+    /* Linux lifecycle: init_registers (incl. DEVICE_MODE RESET)
+     * runs at probe time, before enable_radio writes USB_DMA_CFG.
+     * v0.3.3 wrote USB_DMA_CFG first, right after MCU_WAKEUP, and
+     * the device stalled it (error 31, then 22 on halted-pipe
+     * retries). MCU_WAKEUP is PCI-only in Linux (rt2800pci
+     * STATE_AWAKE); rt2800usb RADIO_ON goes straight to
+     * enable_radio, so it is not sent here. */
     if (init_registers(dev) != 0)
         return -1;
+
+    /* rt2800usb_enable_radio(): wait_wpdma_ready, then USB bulk
+     * DMA enable. Without RX_BULK_EN/TX_BULK_EN no frame moves
+     * over the bulk pipes (v0.3.2: 0 networks). Aggregation off,
+     * timeout 128, limit field masked to 8 bits as in Linux. */
+    for (tries = 0; tries < 100; tries++) {
+        if (reg_read(dev, WPDMA_GLO_CFG, &reg) == 0 &&
+            !(reg & 0x02u) && !(reg & 0x08u)) /* TX/RX_DMA_BUSY */
+            break;
+        Sleep(10);
+    }
+    printf("[diag] WPDMA_GLO_CFG=0x%08x after %d tries\n", reg, tries);
+    usb_dma_ok = write_usb_dma_cfg(dev, "enable_radio");
+    if (!usb_dma_ok)
+        fprintf(stderr, "[diag] USB_DMA_CFG write failed; "
+                        "continuing, will retry before RX enable\n");
 
     /* Wait BBP/RF ready (MAC_STATUS_CFG BBP_RF_BUSY clear). */
     for (tries = 0; tries < 100; tries++) {
@@ -1092,6 +1128,13 @@ static int enable_radio(dev_t *dev)
     if (reg_write(dev, WPDMA_GLO_CFG, reg) != 0)
         return -1;
     printf("[diag] WPDMA_GLO_CFG=0x%08x\n", reg);
+    if (!usb_dma_ok) {
+        usb_dma_ok = write_usb_dma_cfg(dev, "retry-before-rx");
+        if (!usb_dma_ok)
+            fprintf(stderr, "[diag] USB_DMA_CFG still failing; "
+                            "bulk RX/TX likely dead, scan continues "
+                            "for diag counters\n");
+    }
     if (reg_update(dev, MAC_SYS_CTRL, 0x0c, 0x0c) != 0)
         return -1;
     dev->radio_ready = 1;
@@ -1437,7 +1480,7 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.3.3 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.3.4 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
