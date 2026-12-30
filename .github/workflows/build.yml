@@ -1,0 +1,41 @@
+name: build-driver
+on: [push, workflow_dispatch]
+jobs:
+  host-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C host-test test
+  build:
+    # windows-2022 runners preinstall the WDK (10.1.26100.4202);
+    # windows-latest (2025) ships only the VSIX, no WDK headers/libs.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build driver (signing off, test-sign manually below)
+        run: msbuild driver\rt2870_proto.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off /m
+      - name: Test-sign package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = "driver\x64\Release\rt2870_proto"
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item driver\x64\Release\rt2870_proto.sys $pkg
+          Copy-Item driver\x64\Release\rt2870_proto.inf $pkg
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My `
+            -KeyExportPolicy Exportable -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
+          $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" |
+            Sort-Object Name -Descending | Select-Object -First 1
+          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys"
+          if ($LASTEXITCODE) { throw "signtool sys failed" }
+          & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64
+          if ($LASTEXITCODE) { throw "inf2cat failed" }
+          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat"
+          if ($LASTEXITCODE) { throw "signtool cat failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rt2870_proto-package
+          path: driver/x64/Release/rt2870_proto/
