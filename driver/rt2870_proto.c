@@ -256,17 +256,19 @@ static NTSTATUS InitMacRegisters(DEVICE_CONTEXT *ctx)
 
 static NTSTATUS InitBbp(DEVICE_CONTEXT *ctx)
 {
-    /* rt2800_init_bbp_28xx; rev >= RT2860D (0x0101) differs */
-    BOOLEAN revD = ctx->Revision >= 0x0101;
-    const struct { UCHAR reg; UCHAR val; } bbp[] = {
-        { 65, 0x2c }, { 66, 0x38 },
-        { 69, (UCHAR)(revD ? 0x16 : 0x12) },
-        { 73, (UCHAR)(revD ? 0x12 : 0x10) },
+    /* rt2800_init_bbp_28xx; rev >= RT2860D (0x0101) differs.
+     * Mutable copy: MSVC C mode rejects non-constant initializers. */
+    struct { UCHAR reg; UCHAR val; } bbp[] = {
+        { 65, 0x2c }, { 66, 0x38 }, { 69, 0x12 }, { 73, 0x10 },
         { 70, 0x0a }, { 81, 0x37 }, { 82, 0x62 }, { 83, 0x6a },
-        { 84, (UCHAR)(revD ? 0x19 : 0x99) },
-        { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
+        { 84, 0x99 }, { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
         { 103, 0x00 }, { 105, 0x05 }, { 106, 0x35 },
     };
+    if (ctx->Revision >= 0x0101) {
+        bbp[2].val = 0x16; /* BBP69 */
+        bbp[3].val = 0x12; /* BBP73 */
+        bbp[8].val = 0x19; /* BBP84 */
+    }
     ULONG i;
     for (i = 0; i < ARRAYSIZE(bbp); i++) {
         NTSTATUS st = BbpWrite(ctx, bbp[i].reg, bbp[i].val);
