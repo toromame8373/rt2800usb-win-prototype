@@ -98,7 +98,7 @@ static inline int rt2870_parse_beacon(const uint8_t *frame, size_t len,
             }
             break;
         case 3: /* DS Parameter Set: current channel */
-            if (ie_len >= 1)
+            if (ie_len >= 1 && ie[0] >= 1 && ie[0] <= 14)
                 out->channel = ie[0];
             break;
         case 48: /* RSN */
@@ -114,6 +114,9 @@ static inline int rt2870_parse_beacon(const uint8_t *frame, size_t len,
                         ie[p + 2] == 0xac && ie[p + 3] == 4)
                         out->ccmp = 1;
                 }
+                if (i < count)
+                    break; /* truncated pairwise list: do not
+                            * misread following fields */
                 if (p + 2 <= ie_len) {
                     count = (uint16_t)(ie[p] | (ie[p + 1] << 8));
                     p += 2;
@@ -126,6 +129,8 @@ static inline int rt2870_parse_beacon(const uint8_t *frame, size_t len,
                                 out->wpa3_sae = 1;
                         }
                     }
+                    if (i < count)
+                        break; /* truncated AKM list */
                 }
                 if (p + 2 <= ie_len) { /* RSN capabilities */
                     uint16_t caps = (uint16_t)(ie[p] | (ie[p + 1] << 8));
