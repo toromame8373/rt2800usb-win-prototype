@@ -1562,7 +1562,7 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.4.0 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.4.2 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
