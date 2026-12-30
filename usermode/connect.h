@@ -835,6 +835,7 @@ static void handle_eapol(conn_t *c, const uint8_t *data, size_t len)
                                        (1 << 3) | (1 << 8) | (1 << 9));
             printf("[conn] msg3 retransmit -> resend msg4\n");
             send_eapol_key(c, info, NULL, 0, 1);
+            g_ev.eapol_msg = 4; /* PTK already installed */
             return;
         }
         if (eapol_mic_verify(c, data, len) != 0) {
@@ -1281,7 +1282,10 @@ static int pred_assoc(conn_t *c)
 static int pred_eapol4(conn_t *c)
 {
     (void)c;
-    return g_ev.eapol_msg == 4 || g_ev.eapol_msg < 0;
+    /* 5 = group rekey handled, which can only happen after the
+     * 4-way handshake completed (have_ptk), so it also counts. */
+    return g_ev.eapol_msg == 4 || g_ev.eapol_msg == 5 ||
+           g_ev.eapol_msg < 0;
 }
 static int pred_dhcp(conn_t *c)
 {
@@ -1581,13 +1585,24 @@ static int do_connect_bss(dev_t *dev, const rt2870_bss_entry *bss,
             if (do_open_auth(c) != 0)
                 continue;
         }
+        /* Reset BEFORE association: the AP sends EAPOL msg1
+         * immediately after the assoc response, and rx_poll()
+         * inside do_assoc()'s wait processes aggregated frames,
+         * so the whole 4-way handshake can complete before
+         * do_assoc() returns. Resetting after assoc (v0.4.1 bug)
+         * discarded that completion and waited for a msg1 that
+         * would never come again. */
+        g_ev.eapol_msg = 0;
         if (do_assoc(c) != 0)
             continue;
         if (c->akm != 0) {
-            g_ev.eapol_msg = 0;
-            printf("[conn] waiting for 4-way handshake msg1...\n");
+            if (g_ev.eapol_msg == 4 || g_ev.eapol_msg == 5)
+                printf("[conn] 4-way handshake already complete "
+                       "(finished during association)\n");
+            else
+                printf("[conn] waiting for 4-way handshake msg1...\n");
             if (!wait_for(c, 5000, pred_eapol4) ||
-                g_ev.eapol_msg != 4) {
+                (g_ev.eapol_msg != 4 && g_ev.eapol_msg != 5)) {
                 printf("[conn] 4-way handshake failed\n");
                 send_deauth(c, 1);
                 continue;
