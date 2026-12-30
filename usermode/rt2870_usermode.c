@@ -115,6 +115,11 @@
 #define RX_STA_CNT2     0x1708
 #define AMPDU_BA_WINSIZE 0x1040
 #define MCU_WAKEUP      0x31
+#define MCU_LED         0x50
+#define MCU_LED_AG_CONF 0x52
+#define MCU_LED_ACT_CONF 0x53
+#define MCU_LED_POLARITY 0x54
+#define LED_CFG         0x102c
 
 typedef struct {
     HANDLE file;
@@ -875,6 +880,10 @@ static int init_registers(dev_t *dev)
         reg_field(dev, MAX_LEN_CFG, 0x0000c000, 10) ||
         reg_field(dev, MAX_LEN_CFG, 0x000f0000, 10))
         return -1;
+    /* LED_CFG: on 70, off 30, slow-blink 3, R/G/Y mode 3, polar 1 */
+    if (reg_write(dev, LED_CFG, 70 | (30u << 8) | (3u << 16) |
+                  (3u << 24) | (3u << 26) | (3u << 28) | (1u << 30)))
+        return -1;
     if (reg_write(dev, PBF_MAX_PCNT, 0x1f3fbf9f))
         return -1;
     if (reg_field(dev, TX_RTY_CFG, 0x000000ff, 2) ||
@@ -1086,8 +1095,34 @@ static int enable_radio(dev_t *dev)
     if (reg_update(dev, MAC_SYS_CTRL, 0x0c, 0x0c) != 0)
         return -1;
     dev->radio_ready = 1;
+    /* LED configuration from EEPROM (Linux rt2800_enable_radio) */
+    if (dev->eeprom_valid) {
+        uint16_t w;
+        w = eeprom_word(dev, 0x1e); /* LED_AG_CONF */
+        mcu_request(dev, MCU_LED_AG_CONF, 0xff,
+                    (UCHAR)(w & 0xff), (UCHAR)(w >> 8));
+        w = eeprom_word(dev, 0x1f); /* LED_ACT_CONF */
+        mcu_request(dev, MCU_LED_ACT_CONF, 0xff,
+                    (UCHAR)(w & 0xff), (UCHAR)(w >> 8));
+        w = eeprom_word(dev, 0x20); /* LED_POLARITY */
+        mcu_request(dev, MCU_LED_POLARITY, 0xff,
+                    (UCHAR)(w & 0xff), (UCHAR)(w >> 8));
+    }
     printf("radio enabled (MAC/BBP init done)\n");
     return 0;
+}
+
+/* LED on/off via MCU_LED (Linux rt2800_led_set, assoc/bg mode:
+ * arg1 0x60 = on, 0x00 = off; arg0 = EEPROM LED mode).
+ * Blink is done by toggling this from the caller. */
+static void led_set(dev_t *dev, int on)
+{
+    UCHAR ledmode = 0;
+    if (dev->eeprom_valid)
+        ledmode = (UCHAR)((eeprom_word(dev, 0x1d) >> 8) & 0x7f);
+    mcu_request(dev, MCU_LED, 0xff, ledmode, on ? 0x60 : 0x00);
+    printf("[diag] LED %s (ledmode=0x%02x)\n", on ? "on" : "off",
+           ledmode);
 }
 
 /* ---------- active scan: probe TX + RX display ---------- */
@@ -1408,6 +1443,7 @@ static void usage(void)
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
 "  init            info + firmware load + radio init\n"
 "  scan            init + active scan ch1-13 (probe TX), list networks\n"
+"  led on|off|blink  init + LED control (blink = 10 toggles)\n"
 "  wintun-check    check wintun.dll presence/version\n"
 "  wintun-create   create Wintun adapter briefly (admin)\n"
 "options:\n"
@@ -1428,6 +1464,9 @@ int main(int argc, char **argv)
 
     SetConsoleOutputCP(CP_UTF8);
     for (i = 2; i < argc; i++) {
+        if (strcmp(cmd, "led") == 0 && i == 2 &&
+            argv[i][0] != '-')
+            continue; /* led mode argument */
         if (strcmp(argv[i], "--fw") == 0 && i + 1 < argc) {
             fw_path = argv[++i];
         } else if (strcmp(argv[i], "--no-probe") == 0) {
@@ -1467,7 +1506,7 @@ int main(int argc, char **argv)
         return n > 0 ? 0 : 1;
     }
     if (strcmp(cmd, "info") != 0 && strcmp(cmd, "init") != 0 &&
-        strcmp(cmd, "scan") != 0) {
+        strcmp(cmd, "scan") != 0 && strcmp(cmd, "led") != 0) {
         usage();
         return 2;
     }
@@ -1507,6 +1546,26 @@ int main(int argc, char **argv)
             return 1;
         }
         free(fw);
+    }
+    if (strcmp(cmd, "led") == 0) {
+        const char *mode = argc > 2 ? argv[2] : "on";
+        int k;
+        if (strcmp(mode, "on") == 0)
+            led_set(&dev, 1);
+        else if (strcmp(mode, "off") == 0)
+            led_set(&dev, 0);
+        else if (strcmp(mode, "blink") == 0) {
+            for (k = 0; k < 10; k++) {
+                led_set(&dev, k % 2 == 0);
+                Sleep(500);
+            }
+            led_set(&dev, 0);
+        } else {
+            fprintf(stderr, "usage: led on|off|blink\n");
+            WinUsb_Free(dev.usb);
+            CloseHandle(dev.file);
+            return 2;
+        }
     }
     if (strcmp(cmd, "scan") == 0 && do_scan(&dev, dwell, probe) != 0) {
         WinUsb_Free(dev.usb);
