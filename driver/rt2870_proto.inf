@@ -1,0 +1,70 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; INF for WLI-UC-G300N (RT2870F) WiFiCx prototype, modeled on the
+; Microsoft WiFiCx sample. $KMDFVERSION$ is substituted by stampinf
+; during the WDK build. Test-signed only; not for distribution.
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGuid={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/30/2026,0.2.0.0
+CatalogFile=rt2870_proto.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[Manufacturer]
+%Provider%=Models,NTamd64.10.0...22000
+
+[Models.NTamd64.10.0...22000]
+%DeviceDesc%=Install.ndi, USB\VID_0411&PID_00E8
+
+[Install.ndi.NT]
+CopyFiles=DriverFiles
+Characteristics=0x84
+BusType=15
+AddReg=Install.reg
+*IfType=71
+*MediaType=16
+*PhysicalMediaType=9
+
+[DriverFiles]
+rt2870_proto.sys
+
+[Install.ndi.NT.Services]
+AddService=rt2870_proto,0x00000002,Service
+
+[Service]
+DisplayName=%DeviceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\rt2870_proto.sys
+
+[Install.ndi.NT.Wdf]
+KmdfService=rt2870_proto, rt2870_proto_wdfsect
+
+[rt2870_proto_wdfsect]
+KmdfLibraryVersion=$KMDFVERSION$
+
+[Install.reg]
+HKR,Ndi,Service,0,"rt2870_proto"
+HKR,Ndi\Interfaces,UpperRange,0,"ndis5"
+HKR,Ndi\Interfaces,LowerRange,0,"wlan,ethernet"
+HKR,NetworkInterface,*IfConnectorPresent,0x00010001,1
+HKR,NetworkInterface,*ConnectionType,0x00010001,1
+HKR,NetworkInterface,*DirectionType,0x00010001,0
+HKR,NetworkInterface,*AccessType,0x00010001,2
+HKR,NetworkInterface,*HardwareLoopback,0x00010001,0
+
+[SourceDisksNames]
+1=%Disk%,,,""
+
+[SourceDisksFiles]
+rt2870_proto.sys=1
+
+[Strings]
+Provider="rt2800usb-win-prototype"
+DeviceDesc="WLI-UC-G300N (RT2870) WiFiCx prototype"
+Disk="rt2870 prototype disk"
