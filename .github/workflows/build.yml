@@ -19,23 +19,25 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          trap { $_ | Out-String | Set-Content sign.log; exit 1 }
-          $pkg = "driver\x64\Release\rt2870_proto"
-          New-Item -ItemType Directory -Force $pkg | Out-Null
-          Copy-Item driver\x64\Release\rt2870_proto.sys $pkg
-          (Get-Content driver\rt2870_proto.inf) -replace '\$KMDFVERSION\$','1.33' | Set-Content "$pkg\rt2870_proto.inf"
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-            -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My `
-            -KeyExportPolicy Exportable -HashAlgorithm SHA256
-          Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
-          $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" |
-            Sort-Object Name -Descending | Select-Object -First 1
-          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
-          if ($LASTEXITCODE) { throw "signtool sys failed" }
-          & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64 *>> sign.log
-          if ($LASTEXITCODE) { throw "inf2cat failed" }
-          & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
-          if ($LASTEXITCODE) { throw "signtool cat failed" }
+          'sign step start' | Set-Content sign.log
+          try {
+            $pkg = "driver\x64\Release\rt2870_proto"
+            New-Item -ItemType Directory -Force $pkg | Out-Null
+            Copy-Item driver\x64\Release\rt2870_proto.sys $pkg
+            (Get-Content driver\rt2870_proto.inf) -replace '\$KMDFVERSION\$','1.33' | Set-Content "$pkg\rt2870_proto.inf"
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert `
+              -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My `
+              -KeyExportPolicy Exportable -HashAlgorithm SHA256
+            Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
+            $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" |
+              Sort-Object Name -Descending | Select-Object -First 1
+            & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
+            if ($LASTEXITCODE) { throw "signtool sys failed" }
+            & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64 *>> sign.log
+            if ($LASTEXITCODE) { throw "inf2cat failed" }
+            & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
+            if ($LASTEXITCODE) { throw "signtool cat failed" }
+          } catch { $_ | Out-String | Add-Content sign.log; throw }
       - uses: actions/upload-artifact@v4
         with:
           name: rt2870_proto-package
