@@ -28,6 +28,16 @@
  * come after init_registers/DEVICE_MODE RESET (v0.3.3 wrote it
  * first after a PCI-only MCU_WAKEUP and the device stalled it),
  * and a stalled control pipe is reset before any retry.
+ * v0.3.5: that reset (WinUsb_ResetPipe on pipe 0) did not clear
+ * the halt on the real device: USB_DMA_CFG write stalled
+ * (error 31) and every later control transfer failed error 22.
+ * ResetPipe targets bulk/interrupt pipes; the default control
+ * pipe needs CLEAR_FEATURE(ENDPOINT_HALT) and, if the WinUSB
+ * stack still refuses, a WinUsb_Free/Initialize cycle on the
+ * same file handle. Also the RX_BULK_AGG_LIMIT value used
+ * AGGREGATION_SIZE 3840 where Linux uses DATA_FRAME_SIZE 2432
+ * (limit 221 instead of 45), and failure logs are summarised
+ * with a control-dead latch so a wedged pipe aborts fast.
  * Register sequences follow the kernel prototype in ../driver and
  * Linux rt2800usb/rt2800lib (GPL-2.0-or-later).
  */
@@ -135,6 +145,7 @@ typedef struct {
     int eeprom_valid;
     int radio_ready;
     int bulk_in_timeout_ok;
+    int control_dead; /* latched: control pipe wedged, fail fast */
     int channel;
     int tx_chain, rx_chain; /* from EEPROM NIC_CONF0 TXPATH/RXPATH */
     int ext_lna_bg;         /* EEPROM NIC_CONF1 external LNA 2.4G */
@@ -240,6 +251,8 @@ static int enumerate(dev_t *dev, int open_it, int verbose)
     return matches;
 }
 
+static void apply_pipe_timeouts(dev_t *dev, int verbose);
+
 static int query_pipes(dev_t *dev)
 {
     USB_INTERFACE_DESCRIPTOR ifdesc;
@@ -266,35 +279,86 @@ static int query_pipes(dev_t *dev)
             }
         }
     }
-    /* Control-transfer timeout: Linux uses 100ms for registers and
-     * 1000ms for firmware/EEPROM. WinUSB default is far longer, so
-     * a stalled vendor request surfaced only as error 121
-     * (ERROR_SEM_TIMEOUT) with no stage info. PipeId 0 is the
-     * default control pipe. Non-fatal if the policy is rejected. */
-    {
-        ULONG timeout = 1000;
-        if (WinUsb_SetPipePolicy(dev->usb, 0, PIPE_TRANSFER_TIMEOUT,
-                                 sizeof(timeout), &timeout))
-            printf("control pipe timeout set to %lu ms\n",
-                   (unsigned long)timeout);
-        else
-            print_winerr("WinUsb_SetPipePolicy(control timeout) "
-                         "(continuing with default)");
-    }
-    /* Short pipe timeout so scan reads do not hang. */
-    if (dev->bulk_in) {
-        ULONG timeout = 120;
-        if (WinUsb_SetPipePolicy(dev->usb, dev->bulk_in,
-                                 PIPE_TRANSFER_TIMEOUT,
-                                 sizeof(timeout), &timeout))
-            dev->bulk_in_timeout_ok = 1;
-        else
-            print_winerr("WinUsb_SetPipePolicy(PIPE_TRANSFER_TIMEOUT)");
-    }
+    apply_pipe_timeouts(dev, 1);
     return 0;
 }
 
 /* ---------- vendor requests / registers ---------- */
+
+static void apply_pipe_timeouts(dev_t *dev, int verbose)
+{
+    ULONG timeout = 1000;
+    if (WinUsb_SetPipePolicy(dev->usb, 0, PIPE_TRANSFER_TIMEOUT,
+                             sizeof(timeout), &timeout)) {
+        if (verbose)
+            printf("control pipe timeout set to %lu ms\n",
+                   (unsigned long)timeout);
+    } else if (verbose) {
+        print_winerr("WinUsb_SetPipePolicy(control timeout) "
+                     "(continuing with default)");
+    }
+    if (dev->bulk_in) {
+        timeout = 120;
+        if (WinUsb_SetPipePolicy(dev->usb, dev->bulk_in,
+                                 PIPE_TRANSFER_TIMEOUT,
+                                 sizeof(timeout), &timeout))
+            dev->bulk_in_timeout_ok = 1;
+        else if (verbose)
+            print_winerr("WinUsb_SetPipePolicy(PIPE_TRANSFER_TIMEOUT)");
+    }
+}
+
+/* Clear a halted default control pipe, escalating:
+ *  1. WinUsb_ResetPipe(0): documented for bulk/interrupt pipes;
+ *     on the real device it did NOT clear the control halt
+ *     (v0.3.4: error 31 then error 22 forever).
+ *  2. Standard CLEAR_FEATURE(ENDPOINT_HALT) to endpoint 0
+ *     (bmRequestType=0x02 recipient=endpoint, bRequest=1,
+ *     wValue=0 ENDPOINT_HALT, wIndex=0). USB spec: a control
+ *     pipe stall is normally cleared by the next SETUP, but
+ *     WinUSB may keep host-side halt state until told.
+ *  3. WinUsb_Free + WinUsb_Initialize on the same file handle,
+ *     which drops all host-side pipe state. This is the
+ *     user-mode equivalent of replugging for the stack; it
+ *     does not reset the device itself (WinUSB has no device
+ *     reset API; that needs PnP re-enumeration).
+ * stage: 0=ResetPipe, 1=CLEAR_FEATURE, 2=reopen. */
+static void clear_control_halt(dev_t *dev, int stage)
+{
+    if (stage == 0) {
+        BOOL ok = WinUsb_ResetPipe(dev->usb, 0);
+        printf("[diag] halt clear: WinUsb_ResetPipe(0) %s (error %lu)\n",
+               ok ? "ok" : "failed",
+               ok ? 0UL : (unsigned long)GetLastError());
+    } else if (stage == 1) {
+        WINUSB_SETUP_PACKET setup;
+        ULONG done = 0;
+        setup.RequestType = 0x02; /* host-to-device, standard, endpoint */
+        setup.Request = 1;        /* CLEAR_FEATURE */
+        setup.Value = 0;          /* ENDPOINT_HALT */
+        setup.Index = 0;          /* endpoint 0 */
+        setup.Length = 0;
+        BOOL ok = WinUsb_ControlTransfer(dev->usb, setup, NULL, 0,
+                                         &done, NULL);
+        printf("[diag] halt clear: CLEAR_FEATURE(ENDPOINT_HALT,EP0) "
+               "%s (error %lu)\n", ok ? "ok" : "failed",
+               ok ? 0UL : (unsigned long)GetLastError());
+    } else {
+        WINUSB_INTERFACE_HANDLE usb = NULL;
+        WinUsb_Free(dev->usb);
+        dev->usb = NULL;
+        if (WinUsb_Initialize(dev->file, &usb)) {
+            dev->usb = usb;
+            apply_pipe_timeouts(dev, 0);
+            printf("[diag] halt clear: WinUsb reopen ok\n");
+        } else {
+            printf("[diag] halt clear: WinUsb reopen failed "
+                   "(error %lu)\n", (unsigned long)GetLastError());
+            dev->control_dead = 1;
+        }
+    }
+    Sleep(10);
+}
 
 /* One vendor request with stage diagnostics. NOTE the argument
  * order mirrors the USB setup packet: wValue=value, wIndex=index.
@@ -310,10 +374,13 @@ static int vendor_ex(dev_t *dev, int in, UCHAR req, USHORT value,
                      int attempts, const char *label)
 {
     int attempt;
+    DWORD first_err = 0, last_err = 0;
+    DWORD start_all = GetTickCount();
+    if (dev->control_dead || !dev->usb)
+        return -1; /* latched: no log spam, caller aborts fast */
     for (attempt = 1; attempt <= attempts; attempt++) {
         WINUSB_SETUP_PACKET setup;
         ULONG done = 0;
-        DWORD start = GetTickCount();
         setup.RequestType = (UCHAR)((in ? 0x80 : 0x00) | 0x40);
         setup.Request = req;
         setup.Value = value;
@@ -322,25 +389,29 @@ static int vendor_ex(dev_t *dev, int in, UCHAR req, USHORT value,
         if (WinUsb_ControlTransfer(dev->usb, setup, buf, len,
                                    &done, NULL))
             return (int)done;
-        {
-            DWORD e = GetLastError();
-            fprintf(stderr,
-                    "[diag] %s: vendor req=0x%02x dir=%s "
-                    "wValue=0x%04x wIndex=0x%04x len=%lu "
-                    "attempt %d/%d failed error %lu after %lu ms\n",
-                    label ? label : "vendor", req, in ? "IN" : "OUT",
-                    value, index, (unsigned long)len,
-                    attempt, attempts, (unsigned long)e,
-                    (unsigned long)(GetTickCount() - start));
-            if (attempt < attempts) {
-                /* A stalled control pipe stays halted until reset:
-                 * v0.3.3 retried a stall (error 31) without clearing
-                 * it and every retry failed with error 22. Linux
-                 * usb_control_msg clears the halt internally. */
-                WinUsb_ResetPipe(dev->usb, 0);
-                Sleep(10);
-            }
-        }
+        last_err = GetLastError();
+        if (!first_err)
+            first_err = last_err;
+        if (attempt < attempts)
+            clear_control_halt(dev, attempt - 1);
+        if (dev->control_dead)
+            break;
+    }
+    /* One summary line per failed request, not one per attempt:
+     * v0.3.4 printed hundreds of identical error-22 lines. */
+    fprintf(stderr,
+            "[diag] %s: vendor req=0x%02x dir=%s wValue=0x%04x "
+            "wIndex=0x%04x len=%lu failed after %d attempt(s), "
+            "first error %lu, last error %lu, %lu ms\n",
+            label ? label : "vendor", req, in ? "IN" : "OUT",
+            value, index, (unsigned long)len, attempts,
+            (unsigned long)first_err, (unsigned long)last_err,
+            (unsigned long)(GetTickCount() - start_all));
+    if (last_err == 22) { /* ERROR_BAD_COMMAND: pipe wedged */
+        dev->control_dead = 1;
+        fprintf(stderr, "[diag] control pipe wedged (error 22); "
+                        "aborting further control transfers. "
+                        "Replug the device and retry.\n");
     }
     return -1;
 }
@@ -995,21 +1066,39 @@ static int config_ant(dev_t *dev)
  * ignored write. Returns 1 on success. */
 static int write_usb_dma_cfg(dev_t *dev, const char *stage)
 {
-    uint32_t old = 0, reg, back = 0;
-    reg = 128 | (((128u * 3840u / 1024u) - 3u) & 0xff) << 8 |
-          0x00400000u /* RX_BULK_EN */ | 0x00800000u /* TX_BULK_EN */;
+    uint32_t old = 0, base, reg, back = 0;
+    /* Linux rt2800usb_enable_radio(): AGG_TIMEOUT=128,
+     * AGG_LIMIT=((rx_limit 128 * DATA_FRAME_SIZE 2432)/1024)-3
+     * =45, RX_BULK_EN|TX_BULK_EN. v0.3.3/v0.3.4 used 3840
+     * (AGGREGATION_SIZE) giving limit 221, far above the PBF
+     * room Linux budgets; that write stalled on the device. */
+    base = 128u | (45u << 8);
+    reg = base | 0x00400000u /* RX_BULK_EN */ |
+          0x00800000u /* TX_BULK_EN */;
     if (reg_read(dev, USB_DMA_CFG, &old) == 0)
         printf("[diag] USB_DMA_CFG old=0x%08x (%s)\n", old, stage);
     else
         fprintf(stderr, "[diag] USB_DMA_CFG read failed (%s)\n", stage);
-    if (reg_write(dev, USB_DMA_CFG, reg) != 0)
+    /* Split: base fields first, bulk-enable bits second, so a
+     * stall tells us whether the value/address or the bulk
+     * enable itself is rejected. */
+    if (reg_write(dev, USB_DMA_CFG, base) != 0) {
+        fprintf(stderr, "[diag] USB_DMA_CFG base write 0x%08x "
+                        "failed (%s)\n", base, stage);
         return 0;
+    }
+    printf("[diag] USB_DMA_CFG base=0x%08x written (%s)\n", base, stage);
+    if (reg_write(dev, USB_DMA_CFG, reg) != 0) {
+        fprintf(stderr, "[diag] USB_DMA_CFG bulk-enable write "
+                        "0x%08x failed (%s)\n", reg, stage);
+        return 0;
+    }
     if (reg_read(dev, USB_DMA_CFG, &back) == 0)
         printf("[diag] USB_DMA_CFG=0x%08x readback=0x%08x (%s)\n",
                reg, back, stage);
     else
-        printf("[diag] USB_DMA_CFG=0x%08x written, readback failed (%s)\n",
-               reg, stage);
+        printf("[diag] USB_DMA_CFG=0x%08x written, readback "
+               "failed (%s)\n", reg, stage);
     return 1;
 }
 
@@ -1053,12 +1142,16 @@ static int enable_radio(dev_t *dev)
     }
     printf("[diag] WPDMA_GLO_CFG=0x%08x after %d tries\n", reg, tries);
     usb_dma_ok = write_usb_dma_cfg(dev, "enable_radio");
+    if (!usb_dma_ok && dev->control_dead)
+        return -1;
     if (!usb_dma_ok)
         fprintf(stderr, "[diag] USB_DMA_CFG write failed; "
                         "continuing, will retry before RX enable\n");
 
     /* Wait BBP/RF ready (MAC_STATUS_CFG BBP_RF_BUSY clear). */
     for (tries = 0; tries < 100; tries++) {
+        if (dev->control_dead)
+            return -1;
         if (reg_read(dev, MAC_STATUS_CFG, &reg) == 0 && !(reg & 0x3))
             break;
         Sleep(1);
@@ -1480,7 +1573,7 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.3.4 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.3.5 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
