@@ -9,3 +9,5 @@ Debug/
 host-test/test_fw_slice
 host-test/test_scan_logic
 rt2870.bin
+usermode/*.exe
+wintun.dll
