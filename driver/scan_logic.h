@@ -9,9 +9,18 @@
 #ifndef RT2870_SCAN_LOGIC_H
 #define RT2870_SCAN_LOGIC_H
 
+#ifdef _KERNEL_MODE
+/* Kernel build: ntddk.h already included by the .c file. */
+typedef unsigned char uint8_t;
+typedef signed char int8_t;
+typedef unsigned short uint16_t;
+#define memcpy RtlCopyMemory
+#define memset(p, v, n) RtlFillMemory((p), (n), (v))
+#else
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#endif
 
 /* ---- 2.4 GHz channels (JP: 1-13, plus 14 for 802.11b) ---- */
 static inline int rt2870_channel_freq_mhz(int channel)
