@@ -27,7 +27,7 @@ jobs:
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=rt2870 Test" -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -HashAlgorithm SHA256
           Export-Certificate -Cert $cert -FilePath "$pkg\rt2870_test.cer" | Out-Null
           'cert ok' | Add-Content sign.log
-          $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.0.*\x64" | Sort-Object { [version]($_.Name) } -Descending | Select-Object -First 1
+          $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory | Where-Object { $_.Name -like "10.0.*" } | Sort-Object { [version]($_.Name) } -Descending | Select-Object -First 1 | ForEach-Object { Get-Item (Join-Path $_.FullName "x64") }
           $kits.FullName | Add-Content sign.log
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
           "signtool sys exit=$LASTEXITCODE" | Add-Content sign.log
