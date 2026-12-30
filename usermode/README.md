@@ -1,4 +1,4 @@
-# WinUSB ユーザーモード + Wintun 方式 (v0.3.1 試作)
+# WinUSB ユーザーモード + Wintun 方式 (v0.3.2 試作)
 
 カーネルドライバ (`../driver/`) はテスト署名モードが要るため、
 署名済み部品を借りる方式の試作です。
@@ -74,3 +74,33 @@ make -C usermode        # mingw-w64 クロスビルド
 - BSS 更新で既知チャネルが 0 に上書きされる問題、SSID 内制御文字の
   コンソール出力、RSN IE の切り詰め誤読を修正。
 - wintun.dll は exe の隣からのみ読むよう変更 (cwd/PATH 探索を廃止)。
+
+## v0.3.2 修正 (実機 scan で FW ロード時 error 121)
+
+実機 (chipset=0x2860) で `info` は成功したが、`scan` の FW ロードで
+`WinUsb_ControlTransfer failed: error 121` (セマフォタイムアウト) になった。
+Linux rt2800usb / rt2800lib と照合し、以下を修正:
+
+- **USB_DEVICE_MODE の wValue/wIndex が逆だった**: モードは wValue、
+  wIndex=0 が正しい (Linux `rt2x00usb_vendor_request_sw` →
+  `usb_control_msg(value=mode, index=0)`)。v0.3.1 は wValue=0,
+  wIndex=8 を送っていた。
+- **メールボックスアドレス誤り**: H2M_MAILBOX_CSR/CID は
+  0x7010/0x7014 (STATUS 0x701c も追加)。v0.3.1 の 0x0408/0x040c は
+  HOST_CMD_CSR 周辺の別レジスタだった。
+- **レジスタアクセスは MULTI_READ/WRITE が正規** (Linux
+  `rt2x00usb_register_read/write`)。SINGLE_READ が MAC_CSR0 に
+  たまたま答えたため `info` 成功で隠れていた。
+- FW ロード前後を Linux 順序に: AUTOWAKEUP_CFG=0 → CSR ready 待ち →
+  WPDMA 停止 → AutoRun 検出 (DEVICE_MODE IN wValue=0x11、AutoRun なら
+  書き込み省略) → 64B チャンク MULTI_WRITE → CID/STATUS=~0 →
+  DEVICE_MODE(FIRMWARE) → PBF ready 待ち → WPDMA 停止 →
+  BBP_AGENT/MAILBOX_CSR/INT_SRC 初期化 → MCU_BOOT_SIGNAL。
+- 診断ログ追加: 各段階・進捗・失敗時の req/dir/wValue/wIndex/len/
+  試行回数/エラー/経過ms を `[diag]` で表示。制御転送タイムアウトを
+  1000ms に設定し、タイムアウト時はパイプをリセットして最大3回再試行
+  (Linux の再試行方式に合わせた)。
+- カーネル側 `driver/rt2870_proto.c` にも同じ3点 (MULTI 化、
+  メールボックスアドレス、DEVICE_MODE 順序) を反映。
+
+実機での再確認待ち: `scan` で `[diag] fw:` ログがどこまで進むか。
