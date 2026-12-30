@@ -29,10 +29,11 @@ jobs:
           'cert ok' | Add-Content sign.log
           $kits = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Directory | Where-Object { $_.Name -like "10.0.*" } | Sort-Object { [version]($_.Name) } -Descending | Select-Object -First 1 | ForEach-Object { Get-Item (Join-Path $_.FullName "x64") }
           $kits.FullName | Add-Content sign.log
+          Get-ChildItem $kits.FullName -Filter '*cat*' | Out-String | Add-Content sign.log
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
           "signtool sys exit=$LASTEXITCODE" | Add-Content sign.log
           $pkgAbs = (Resolve-Path $pkg).Path
-          $p = Start-Process -FilePath "$($kits.FullName)\inf2cat.exe" -ArgumentList "/driver:$pkgAbs","/os:10_NI_X64","/verbose" -Wait -PassThru -RedirectStandardOutput inf2cat.out -RedirectStandardError inf2cat.err; Get-Content inf2cat.out,inf2cat.err -ErrorAction SilentlyContinue | Add-Content sign.log; $LASTEXITCODE = $p.ExitCode
+          $p = Start-Process -FilePath "$($kits.FullName)\inf2cat.exe" -ArgumentList "/driver:$pkgAbs","/os:10_X64,10_NI_X64,10_CO_X64","/verbose" -Wait -PassThru -RedirectStandardOutput inf2cat.out -RedirectStandardError inf2cat.err; Get-Content inf2cat.out,inf2cat.err -ErrorAction SilentlyContinue | Add-Content sign.log; $LASTEXITCODE = $p.ExitCode
           "inf2cat exit=$LASTEXITCODE" | Add-Content sign.log
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
           "signtool cat exit=$LASTEXITCODE" | Add-Content sign.log
