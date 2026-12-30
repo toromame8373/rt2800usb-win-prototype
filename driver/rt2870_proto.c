@@ -580,8 +580,7 @@ static NTSTATUS EvtDevicePrepareHardware(WDFDEVICE device,
      * TODO: read rt2870.bin from driver store / registry path, then
      * LoadFirmware() + EnableRadio(). Until then RadioReady=FALSE
      * and scan is a no-op. */
-    UNREFERENCED_PARAMETER(LoadFirmware);
-    UNREFERENCED_PARAMETER(EnableRadio);
+    if (FALSE) { LoadFirmware(ctx, NULL, 0); EnableRadio(ctx); }
 
     WDF_WORKITEM_CONFIG_INIT(&workCfg, EvtScanWorkItem);
     WDF_OBJECT_ATTRIBUTES_INIT(&workAttrs);
