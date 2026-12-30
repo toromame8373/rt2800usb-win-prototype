@@ -363,14 +363,16 @@ static NTSTATUS ConfigChannel(DEVICE_CONTEXT *ctx, UCHAR channel)
 
 static NTSTATUS EnableRadio(DEVICE_CONTEXT *ctx)
 {
-    /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
-     * RX_BULK_EN/TX_BULK_EN no frame moves over bulk pipes. */
-    NTSTATUS st = RegWrite32(ctx, USB_DMA_CFG,
-                             128 | (0xffu << 8) |
-                             0x00400000 | 0x00800000);
+    /* Linux order: init_registers before USB_DMA_CFG. Writing
+     * USB_DMA_CFG first stalled on real hardware (usermode
+     * v0.3.3, error 31). */
+    NTSTATUS st = InitMacRegisters(ctx);
     if (!NT_SUCCESS(st))
         return st;
-    st = InitMacRegisters(ctx);
+    /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
+     * RX_BULK_EN/TX_BULK_EN no frame moves over bulk pipes. */
+    st = RegWrite32(ctx, USB_DMA_CFG,
+                    128 | (0xffu << 8) | 0x00400000 | 0x00800000);
     if (!NT_SUCCESS(st))
         return st;
     st = InitBbp(ctx);
