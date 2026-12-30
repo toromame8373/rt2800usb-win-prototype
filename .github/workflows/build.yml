@@ -36,10 +36,13 @@ jobs:
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
           "signtool cat exit=$LASTEXITCODE" | Add-Content sign.log
           Get-ChildItem $pkg | Out-String | Add-Content sign.log
+          Copy-Item sign.log $pkg -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: rt2870_proto-package
           path: driver/x64/Release/rt2870_proto/
+        if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
