@@ -318,13 +318,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassA(&wc);
     g_hwnd = CreateWindowA("Rt2870Gui",
-        "RT2870 WinUSB GUI v0.3.4",
+        "RT2870 WinUSB GUI v0.3.5",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         680, 530, NULL, NULL, inst, NULL);
     if (!g_hwnd)
         return 1;
     redirect_stdio_to_log();
-    printf("rt2870-gui v0.3.4\n");
+    printf("rt2870-gui v0.3.5\n");
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
