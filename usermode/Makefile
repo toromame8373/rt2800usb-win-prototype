@@ -5,8 +5,13 @@ CFLAGS  ?= -O2 -Wall -Wextra -std=c11
 LDFLAGS ?= -static-libgcc
 LIBS    := -lwinusb -lsetupapi
 
+all: rt2870-usermode.exe rt2870-gui.exe
+
 rt2870-usermode.exe: rt2870_usermode.c ../driver/scan_logic.h ../host-test/fw_slice.h
 	$(CC) $(CFLAGS) -o $@ rt2870_usermode.c $(LDFLAGS) $(LIBS)
 
+rt2870-gui.exe: gui.c rt2870_usermode.c ../driver/scan_logic.h ../host-test/fw_slice.h
+	$(CC) $(CFLAGS) -mwindows -o $@ gui.c $(LDFLAGS) $(LIBS) -lcomctl32
+
 clean:
-	rm -f rt2870-usermode.exe
+	rm -f rt2870-usermode.exe rt2870-gui.exe
