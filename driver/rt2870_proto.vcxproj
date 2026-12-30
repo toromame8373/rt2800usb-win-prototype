@@ -87,7 +87,7 @@
     <Inf><TimeStamp>1.0</TimeStamp></Inf>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <Inf Include="rt2870_proto.inf" />
+    <None Include="rt2870_proto.inf" />
     <ClCompile Include="rt2870_proto.c" />
     <ClInclude Include="scan_logic.h" />
     <ClInclude Include="..\host-test\fw_slice.h" />
