@@ -4,8 +4,12 @@
  * first 4096 bytes, others (incl. RT2870) use offset 4096, length 4096. */
 #ifndef FW_SLICE_H
 #define FW_SLICE_H
+#ifdef RT2870_KERNEL
+typedef unsigned short uint16_t;
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #define RT2870_FW_IMAGE_BASE 0x3000u
 #define RT2870_FW_SLICE_LEN 4096u
