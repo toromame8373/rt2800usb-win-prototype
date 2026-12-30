@@ -31,7 +31,8 @@ jobs:
           $kits.FullName | Add-Content sign.log
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.sys" *>> sign.log
           "signtool sys exit=$LASTEXITCODE" | Add-Content sign.log
-          & "$($kits.FullName)\inf2cat.exe" /driver:$pkg /os:10_NI_X64 /verbose *>> sign.log
+          $pkgAbs = (Resolve-Path $pkg).Path
+          cmd /c "`"$($kits.FullName)\inf2cat.exe`" /driver:$pkgAbs /os:10_NI_X64 /verbose >> sign.log 2>&1"
           "inf2cat exit=$LASTEXITCODE" | Add-Content sign.log
           & "$($kits.FullName)\signtool.exe" sign /fd sha256 /sha1 $cert.Thumbprint "$pkg\rt2870_proto.cat" *>> sign.log
           "signtool cat exit=$LASTEXITCODE" | Add-Content sign.log
