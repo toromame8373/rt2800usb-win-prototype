@@ -11,6 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: microsoft/setup-msbuild@v2
+      - name: Marker
+        shell: pwsh
+        run: |
+          Get-Location | Out-String | Set-Content sign.log
+          Get-ChildItem | Out-String | Add-Content sign.log
       - name: Build driver
         run: msbuild driver\rt2870_proto.vcxproj /p:Configuration=Release /p:Platform=x64 /p:SignMode=Off /m /fl /flp:logfile=build.log;verbosity=detailed
       - name: Test-sign package
