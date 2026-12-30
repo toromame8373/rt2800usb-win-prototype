@@ -16,7 +16,15 @@
  *
  * Implemented: device enumeration, chip ID, EEPROM/MAC read, firmware
  * load (rt2870.bin supplied by the user, not bundled), MAC/BBP/RF
- * initialization, channel config, passive scan display (beacons).
+ * initialization, channel config, active scan (probe request TX +
+ * beacon/probe-response RX display).
+ *
+ * v0.3.2 scan saw 0 networks: USB_DMA_CFG (RX/TX bulk enable) was
+ * never written and WPDMA TX/RX DMA stayed disabled after firmware
+ * load, so no frame could move over bulk pipes. v0.3.3 follows the
+ * Linux rt2800usb_enable_radio() + rt2800_enable_radio() sequence:
+ * MCU_WAKEUP, USB_DMA_CFG, init_registers, BBP/RF init, antenna
+ * config, WPDMA enable, then MAC TX/RX enable.
  * Register sequences follow the kernel prototype in ../driver and
  * Linux rt2800usb/rt2800lib (GPL-2.0-or-later).
  */
@@ -44,6 +52,7 @@
 #define USB_EEPROM_READ   0x09
 #define USB_MODE_FIRMWARE 0x08
 #define USB_MODE_AUTORUN  0x11
+#define USB_MODE_RESET    0x01
 
 /* CSR registers */
 #define MAC_CSR0        0x1000
@@ -68,6 +77,44 @@
 #define AUTOWAKEUP_CFG  0x1208
 #define RX_FILTER_CFG   0x1400
 #define EFUSE_CTRL      0x0580
+#define USB_DMA_CFG     0x02a0
+#define US_CYC_CNT      0x02a4
+#define PBF_CFG         0x0408
+#define PBF_MAX_PCNT    0x040c
+#define MAX_LEN_CFG     0x1018
+#define MAC_STATUS_CFG  0x1200
+#define PWR_PIN_CFG     0x1204
+#define XIFS_TIME_CFG   0x1100
+#define BKOFF_SLOT_CFG  0x1104
+#define CH_TIME_CFG     0x110c
+#define BCN_TIME_CFG    0x1114
+#define TX_SW_CFG0      0x1330
+#define TX_SW_CFG1      0x1334
+#define TXOP_CTRL_CFG   0x1340
+#define TX_RTS_CFG      0x1344
+#define TX_TIMEOUT_CFG  0x1348
+#define TX_RTY_CFG      0x134c
+#define TX_LINK_CFG     0x1350
+#define HT_FBK_CFG0     0x1354
+#define HT_FBK_CFG1     0x1358
+#define LG_FBK_CFG0     0x135c
+#define LG_FBK_CFG1     0x1360
+#define CCK_PROT_CFG    0x1364
+#define OFDM_PROT_CFG   0x1368
+#define MM20_PROT_CFG   0x136c
+#define MM40_PROT_CFG   0x1370
+#define GF20_PROT_CFG   0x1374
+#define GF40_PROT_CFG   0x1378
+#define EXP_ACK_TIME    0x1380
+#define AUTO_RSP_CFG    0x1404
+#define LEGACY_BASIC_RATE 0x1408
+#define HT_BASIC_RATE   0x140c
+#define TXOP_HLDR_ET    0x1608
+#define RX_STA_CNT0     0x1700
+#define RX_STA_CNT1     0x1704
+#define RX_STA_CNT2     0x1708
+#define AMPDU_BA_WINSIZE 0x1040
+#define MCU_WAKEUP      0x31
 
 typedef struct {
     HANDLE file;
@@ -81,6 +128,10 @@ typedef struct {
     int radio_ready;
     int bulk_in_timeout_ok;
     int channel;
+    int tx_chain, rx_chain; /* from EEPROM NIC_CONF0 TXPATH/RXPATH */
+    int ext_lna_bg;         /* EEPROM NIC_CONF1 external LNA 2.4G */
+    int lna_gain;           /* EEPROM LNA BG gain */
+    uint16_t probe_seq;
     char path[MAX_PATH];
 } dev_t;
 
@@ -311,6 +362,80 @@ static int reg_update(dev_t *dev, USHORT addr, uint32_t mask, uint32_t val)
     return reg_write(dev, addr, (reg & ~mask) | (val & mask));
 }
 
+/* Read-modify-write one FIELD32-style field (mask + unshifted value). */
+static int reg_field(dev_t *dev, USHORT addr, uint32_t mask, uint32_t val)
+{
+    uint32_t reg;
+    int shift = 0;
+    if (reg_read(dev, addr, &reg) != 0)
+        return -1;
+    while (mask && !(mask & 1u)) {
+        mask >>= 1;
+        shift++;
+    }
+    reg &= ~(mask << shift);
+    reg |= (val & mask) << shift;
+    return reg_write(dev, addr, reg);
+}
+
+/* Linux rt2800_mcu_request(): wait for mailbox OWNER==0, claim it
+ * with token/args, then write the command to HOST_CMD_CSR.
+ * Best-effort: log and continue if the MCU never releases it. */
+static void mcu_request(dev_t *dev, UCHAR command, UCHAR token,
+                        UCHAR arg0, UCHAR arg1)
+{
+    uint32_t reg = 0;
+    int i;
+    for (i = 0; i < 100; i++) {
+        if (reg_read(dev, H2M_MAILBOX_CSR, &reg) == 0 &&
+            (reg & 0xff000000u) == 0)
+            break;
+        Sleep(1);
+    }
+    if (i == 100) {
+        fprintf(stderr, "[diag] mcu cmd 0x%02x: mailbox OWNER never "
+                        "released (0x%08x), skipping\n", command, reg);
+        return;
+    }
+    /* OWNER=1, CMD_TOKEN, ARG1, ARG0 (rt2800.h field layout) */
+    reg = 0x01000000u | ((uint32_t)token << 16) |
+          ((uint32_t)arg1 << 8) | arg0;
+    if (reg_write(dev, H2M_MAILBOX_CSR, reg) != 0 ||
+        reg_write(dev, HOST_CMD_CSR, command) != 0)
+        fprintf(stderr, "[diag] mcu cmd 0x%02x write failed\n", command);
+    else
+        printf("[diag] mcu cmd 0x%02x sent\n", command);
+}
+
+static int bbp_read(dev_t *dev, UCHAR reg, UCHAR *val)
+{
+    uint32_t csr;
+    int i;
+    for (i = 0; i < 100; i++) {
+        if (reg_read(dev, BBP_CSR_CFG, &csr) != 0)
+            return -1;
+        if (!(csr & 0x00020000))
+            break;
+        Sleep(1);
+    }
+    if (i == 100)
+        return -1;
+    /* BUSY | READ_CONTROL (0x00010000) | reg<<8, serial mode. */
+    csr = ((uint32_t)reg << 8) | 0x00030000;
+    if (reg_write(dev, BBP_CSR_CFG, csr) != 0)
+        return -1;
+    for (i = 0; i < 100; i++) {
+        if (reg_read(dev, BBP_CSR_CFG, &csr) != 0)
+            return -1;
+        if (!(csr & 0x00020000)) {
+            *val = (UCHAR)(csr & 0xff);
+            return 0;
+        }
+        Sleep(1);
+    }
+    return -1;
+}
+
 static int bbp_write(dev_t *dev, UCHAR reg, UCHAR val)
 {
     uint32_t csr;
@@ -374,6 +499,21 @@ static int read_chip_eeprom(dev_t *dev)
         return -1;
     }
     dev->eeprom_valid = 1;
+    {
+        uint16_t nic0 = eeprom_word(dev, 0x1a); /* NIC_CONF0 */
+        uint16_t nic1 = eeprom_word(dev, 0x1b); /* NIC_CONF1 */
+        dev->rx_chain = nic0 & 0x000f;
+        dev->tx_chain = (nic0 >> 4) & 0x000f;
+        if (dev->rx_chain < 1 || dev->rx_chain > 3) dev->rx_chain = 2;
+        if (dev->tx_chain < 1 || dev->tx_chain > 3) dev->tx_chain = 2;
+        dev->ext_lna_bg = (nic1 & 0x0004) ? 1 : 0;
+        dev->lna_gain = eeprom_word(dev, 0x22) & 0x00ff; /* LNA BG */
+        printf("[diag] eeprom: tx_chain=%d rx_chain=%d rf_type=%u "
+               "ext_lna_bg=%d lna_gain=%d freq_offset=%u\n",
+               dev->tx_chain, dev->rx_chain, (nic0 >> 8) & 0x000f,
+               dev->ext_lna_bg, dev->lna_gain,
+               eeprom_word(dev, 0x1d) & 0x00ff);
+    }
     memcpy(dev->mac, &dev->eeprom[4], 6);
     printf("MAC %02x:%02x:%02x:%02x:%02x:%02x\n",
            dev->mac[0], dev->mac[1], dev->mac[2],
@@ -627,7 +767,9 @@ static int config_channel(dev_t *dev, int channel)
     rf3 = rf_table[channel - 1].rf3;
     rf4 = rf_table[channel - 1].rf4;
     if (dev->eeprom_valid) {
-        uint16_t freq = eeprom_word(dev, 0x1d);
+        /* EEPROM_FREQ_OFFSET is the low byte; RF4_FREQ_OFFSET field
+         * is 6 bits at <<15 (Linux rt2800_config_channel_rf2xxx). */
+        uint16_t freq = eeprom_word(dev, 0x1d) & 0x00ff;
         unsigned pwr1 = dev->eeprom[0x52 + channel - 1];
         unsigned pwr2 = dev->eeprom[0x60 + channel - 1];
         if (pwr1 > 31) pwr1 = 31;
@@ -636,6 +778,14 @@ static int config_channel(dev_t *dev, int channel)
         rf3 = (rf3 & ~0x00003e00u) | ((uint32_t)pwr1 << 9);
         rf4 = (rf4 & ~0x000007c0u) | ((uint32_t)pwr2 << 6);
     }
+    /* RF2 antenna chain bits (Linux rt2800_config_channel_rf2xxx):
+     * single-chain parts must disable the unused chain explicitly. */
+    if (dev->tx_chain == 1)
+        rf2 |= 0x00004000u; /* RF2_ANTENNA_TX1 */
+    if (dev->rx_chain == 1)
+        rf2 |= 0x00020040u; /* RF2_ANTENNA_RX1 | RX2 */
+    else if (dev->rx_chain == 2)
+        rf2 |= 0x00000040u; /* RF2_ANTENNA_RX2 */
     rf4 &= ~0x00200000u; /* HT20 */
     for (round = 0; round < 3; round++) {
         uint32_t rf3v = (round == 1) ? (rf3 | 0x4) : (rf3 & ~0x4u);
@@ -644,26 +794,256 @@ static int config_channel(dev_t *dev, int channel)
             return -1;
         Sleep(1);
     }
+    /* BBP channel tuning (Linux rt2800_config_channel, 2.4 GHz):
+     * RX filter gain from LNA, AGC / VGA settings. */
+    {
+        int gain = 0x37 - dev->lna_gain;
+        if (bbp_write(dev, 62, (UCHAR)gain) ||
+            bbp_write(dev, 63, (UCHAR)gain) ||
+            bbp_write(dev, 64, (UCHAR)gain) ||
+            bbp_write(dev, 86, 0x00))
+            return -1;
+        if (dev->ext_lna_bg) {
+            if (bbp_write(dev, 82, 0x62) || bbp_write(dev, 82, 0x62) ||
+                bbp_write(dev, 75, 0x46))
+                return -1;
+        } else {
+            if (bbp_write(dev, 82, 0x84) || bbp_write(dev, 75, 0x50))
+                return -1;
+        }
+    }
     dev->channel = channel;
     Sleep(2);
     return 0;
 }
 
+/* MAC register init, subset of Linux rt2800_init_registers() for
+ * RT2860/USB (WCID/IVEIV/beacon table clearing omitted: not needed
+ * for scan/probe, shared-key modes are cleared). */
+static int init_registers(dev_t *dev)
+{
+    uint32_t reg;
+    int i;
+    /* rt2800usb_init_registers(): reset CSR/BBP via DEVICE_MODE. */
+    if (reg_read(dev, PBF_SYS_CTRL, &reg) != 0)
+        return -1;
+    if (reg_write(dev, PBF_SYS_CTRL, reg & ~0x00002000u) ||
+        reg_write(dev, MAC_SYS_CTRL, 0x00000003) || /* RESET_CSR|BBP */
+        vendor_ex(dev, 0, USB_DEVICE_MODE, USB_MODE_RESET, 0,
+                  NULL, 0, 3, "device-mode reset") != 0 ||
+        reg_write(dev, MAC_SYS_CTRL, 0))
+        return -1;
+
+    if (reg_write(dev, LEGACY_BASIC_RATE, 0x0000013f) ||
+        reg_write(dev, HT_BASIC_RATE, 0x00008003) ||
+        reg_write(dev, MAC_SYS_CTRL, 0))
+        return -1;
+    /* BCN_TIME_CFG: interval 1600, TSF/tbtt/beacon-gen off */
+    if (reg_field(dev, BCN_TIME_CFG, 0xffff, 1600) ||
+        reg_field(dev, BCN_TIME_CFG, 0x001f0000, 0) ||
+        reg_field(dev, BCN_TIME_CFG, 0xf0000000, 0))
+        return -1;
+    /* RX filter for scanning (monitoring): accept broadcast,
+     * multicast and frames not addressed to us (beacons/probe
+     * responses), drop CRC/PHY/version errors and duplicates and
+     * control frames. Linux rt2800_config_filter() equivalent. */
+    if (reg_write(dev, RX_FILTER_CFG,
+                  0x00000001 | 0x00000002 | 0x00000010 | 0x00000080 |
+                  0x00000100 | 0x00000200 | 0x00000400 | 0x00000800 |
+                  0x00001000 | 0x00002000 | 0x00008000 | 0x00010000))
+        return -1;
+    if (reg_field(dev, BKOFF_SLOT_CFG, 0x000000ff, 9) ||
+        reg_field(dev, BKOFF_SLOT_CFG, 0x0000ff00, 2))
+        return -1;
+    /* RT2860 falls in the else branch of TX_SW_CFG selection. */
+    if (reg_write(dev, TX_SW_CFG0, 0x00000000) ||
+        reg_write(dev, TX_SW_CFG1, 0x00080606))
+        return -1;
+    if (reg_field(dev, TX_LINK_CFG, 0x000000ff, 32) ||
+        reg_field(dev, TX_LINK_CFG, 0x00000f00, 0) ||
+        reg_field(dev, TX_LINK_CFG, 0x00001000, 1) || /* CF_ACK_EN */
+        reg_field(dev, TX_LINK_CFG, 0xffff0000, 0))
+        return -1;
+    if (reg_field(dev, TX_TIMEOUT_CFG, 0x000000f0, 9) ||
+        reg_field(dev, TX_TIMEOUT_CFG, 0x0000ff00, 32) ||
+        reg_field(dev, TX_TIMEOUT_CFG, 0x00ff0000, 10))
+        return -1;
+    /* MAX_LEN_CFG: MAX_MPDU=AGGREGATION_SIZE(3840), MAX_PSDU=3 (USB),
+     * MIN_PSDU=MIN_MPDU=10 */
+    if (reg_field(dev, MAX_LEN_CFG, 0x00000fff, 3840) ||
+        reg_field(dev, MAX_LEN_CFG, 0x00003000, 3) ||
+        reg_field(dev, MAX_LEN_CFG, 0x0000c000, 10) ||
+        reg_field(dev, MAX_LEN_CFG, 0x000f0000, 10))
+        return -1;
+    if (reg_write(dev, PBF_MAX_PCNT, 0x1f3fbf9f))
+        return -1;
+    if (reg_field(dev, TX_RTY_CFG, 0x000000ff, 2) ||
+        reg_field(dev, TX_RTY_CFG, 0x0000ff00, 2) ||
+        reg_field(dev, TX_RTY_CFG, 0x0fff0000, 2000) ||
+        reg_field(dev, TX_RTY_CFG, 0x70000000, 0x4)) /* AUTO_FB */
+        return -1;
+    if (reg_field(dev, AUTO_RSP_CFG, 0x000000ff, 0x07))
+        return -1;
+    /* Protection configs (CCK/OFDM/MM20/MM40/GF20/GF40) */
+    {
+        static const struct { USHORT addr; uint32_t rate, ctrl, allow; }
+        prot[] = {
+            { CCK_PROT_CFG,  3,      0, 0x17 },
+            { OFDM_PROT_CFG, 3,      0, 0x17 },
+            { MM20_PROT_CFG, 0x4004, 1, 0x16 },
+            { MM40_PROT_CFG, 0x4084, 1, 0x3e },
+            { GF20_PROT_CFG, 0x4004, 1, 0x16 },
+            { GF40_PROT_CFG, 0x4084, 1, 0x3e },
+        };
+        size_t k;
+        for (k = 0; k < sizeof(prot) / sizeof(prot[0]); k++) {
+            if (reg_field(dev, prot[k].addr, 0x0000ffff, prot[k].rate) ||
+                reg_field(dev, prot[k].addr, 0x00030000, prot[k].ctrl) ||
+                reg_field(dev, prot[k].addr, 0x00040000, 1) ||
+                reg_field(dev, prot[k].addr, 0x03f00000, prot[k].allow) ||
+                reg_field(dev, prot[k].addr, 0x04000000, 0))
+                return -1;
+        }
+    }
+    /* USB PBF + WPDMA burst size (DMA itself enabled later) */
+    if (reg_write(dev, PBF_CFG, 0x00f40006))
+        return -1;
+    if (reg_read(dev, WPDMA_GLO_CFG, &reg) != 0)
+        return -1;
+    reg &= ~(0x01u | 0x02u | 0x04u | 0x08u | 0x40u | 0x80u |
+             0xff00u | 0xffff0000u);
+    reg |= 0x30u; /* WP_DMA_BURST_SIZE=3 */
+    if (reg_write(dev, WPDMA_GLO_CFG, reg))
+        return -1;
+    if (reg_field(dev, TXOP_CTRL_CFG, 0x000000ff, 0x3f) ||
+        reg_field(dev, TXOP_CTRL_CFG, 0x0000ff00, 88) ||
+        reg_field(dev, TXOP_CTRL_CFG, 0x000f0000, 0) ||
+        reg_write(dev, TXOP_HLDR_ET, 0x00000002))
+        return -1;
+    if (reg_field(dev, TX_RTS_CFG, 0x000000ff, 7) ||
+        reg_field(dev, TX_RTS_CFG, 0x00ffff00, 2347) ||
+        reg_field(dev, TX_RTS_CFG, 0x01000000, 1) ||
+        reg_write(dev, EXP_ACK_TIME, 0x002400ca))
+        return -1;
+    if (reg_field(dev, XIFS_TIME_CFG, 0x000000ff, 16) ||
+        reg_field(dev, XIFS_TIME_CFG, 0x0000ff00, 16) ||
+        reg_field(dev, XIFS_TIME_CFG, 0x000f0000, 4) ||
+        reg_field(dev, XIFS_TIME_CFG, 0x1ff00000, 314) ||
+        reg_field(dev, XIFS_TIME_CFG, 0x20000000, 1) ||
+        reg_write(dev, PWR_PIN_CFG, 0x00000003))
+        return -1;
+    for (i = 0; i < 4; i++) /* SHARED_KEY_MODE_ENTRY(i) = 0x1030+i*4? */
+        if (reg_write(dev, (USHORT)(0x7000 + i * 4), 0) /* SHARED_KEY_MODE */)
+            return -1;
+    if (reg_field(dev, US_CYC_CNT, 0x000000ff, 30))
+        return -1;
+    /* Fallback rate tables: packed nibbles per MCS */
+    if (reg_write(dev, HT_FBK_CFG0, 0x65432100) ||
+        reg_write(dev, HT_FBK_CFG1, 0xedca9888) ||
+        reg_write(dev, LG_FBK_CFG0, 0xedca9888) ||
+        reg_write(dev, LG_FBK_CFG1, 0x00002100))
+        return -1;
+    if (reg_field(dev, AMPDU_BA_WINSIZE, 0x0000003f, 0))
+        return -1;
+    /* Clear error counters (clear-on-read) */
+    (void)reg_read(dev, RX_STA_CNT0, &reg);
+    (void)reg_read(dev, RX_STA_CNT1, &reg);
+    (void)reg_read(dev, RX_STA_CNT2, &reg);
+    if (reg_field(dev, CH_TIME_CFG, 0x0000001f, 0x1f))
+        return -1;
+    printf("[diag] init_registers done\n");
+    return 0;
+}
+
+/* BBP1/BBP3 antenna chain config (Linux rt2800_config_ant). */
+static int config_ant(dev_t *dev)
+{
+    UCHAR r1, r3;
+    if (bbp_read(dev, 1, &r1) != 0 || bbp_read(dev, 3, &r3) != 0) {
+        fprintf(stderr, "[diag] BBP1/3 read failed\n");
+        return -1;
+    }
+    r1 = (UCHAR)((r1 & ~0x18) |
+                 ((dev->tx_chain == 1 ? 0 : 2) << 3));
+    r3 = (UCHAR)((r3 & ~0x18) |
+                 ((dev->rx_chain == 1 ? 0 :
+                   dev->rx_chain == 2 ? 1 : 2) << 3));
+    if (bbp_write(dev, 3, r3) || bbp_write(dev, 1, r1))
+        return -1;
+    printf("[diag] config_ant: BBP1=0x%02x BBP3=0x%02x\n", r1, r3);
+    return 0;
+}
+
 static int enable_radio(dev_t *dev)
 {
-    static const struct { UCHAR reg, val; } bbp[] = {
-        { 65, 0x2c }, { 66, 0x38 }, { 69, 0x12 }, { 73, 0x10 },
+    /* rt2800_init_bbp_28xx; revision >= RT2860D (0x0101) values
+     * differ for BBP69/73/84. This device reports rev 0x0103. */
+    int rev_d = dev->revision >= 0x0101;
+    const struct { UCHAR reg, val; } bbp[] = {
+        { 65, 0x2c }, { 66, 0x38 },
+        { 69, (UCHAR)(rev_d ? 0x16 : 0x12) },
+        { 73, (UCHAR)(rev_d ? 0x12 : 0x10) },
         { 70, 0x0a }, { 81, 0x37 }, { 82, 0x62 }, { 83, 0x6a },
-        { 84, 0x99 }, { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
+        { 84, (UCHAR)(rev_d ? 0x19 : 0x99) },
+        { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
         { 103, 0x00 }, { 105, 0x05 }, { 106, 0x35 },
     };
     size_t i;
-    uint32_t dw0, dw1;
-    if (reg_write(dev, MAC_SYS_CTRL, 0) != 0)
+    uint32_t dw0, dw1, reg;
+    int tries;
+
+    /* STATE_RADIO_ON: wake MCU first (rt2800usb_set_device_state). */
+    mcu_request(dev, MCU_WAKEUP, 0xff, 0, 2);
+    Sleep(1);
+
+    /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
+     * RX_BULK_EN/TX_BULK_EN no frame moves over the bulk pipes;
+     * this was missing in v0.3.2 (0 networks). Aggregation off,
+     * timeout 128, limit from Linux formula with rx limit 128 and
+     * AGGREGATION_SIZE 3840: (128*3840/1024)-3 = 477 -> field is
+     * 8 bits, Linux value truncates in hardware field; use 0xff
+     * cap via field write below by masking to 8 bits. */
+    reg = 128 | (((128u * 3840u / 1024u) - 3u) & 0xff) << 8 |
+          0x00400000u /* RX_BULK_EN */ | 0x00800000u /* TX_BULK_EN */;
+    if (reg_write(dev, USB_DMA_CFG, reg) != 0)
         return -1;
-    /* keep other-BSS + broadcast so passive scan sees beacons */
-    if (reg_write(dev, RX_FILTER_CFG, 0x00077f97) != 0)
+    printf("[diag] USB_DMA_CFG=0x%08x\n", reg);
+
+    if (init_registers(dev) != 0)
         return -1;
+
+    /* Wait BBP/RF ready (MAC_STATUS_CFG BBP_RF_BUSY clear). */
+    for (tries = 0; tries < 100; tries++) {
+        if (reg_read(dev, MAC_STATUS_CFG, &reg) == 0 && !(reg & 0x3))
+            break;
+        Sleep(1);
+    }
+    if (tries == 100)
+        fprintf(stderr, "[diag] BBP/RF busy timeout (0x%08x), "
+                        "continuing\n", reg);
+
+    if (reg_write(dev, H2M_BBP_AGENT, 0) ||
+        reg_write(dev, H2M_MAILBOX_CSR, 0) ||
+        reg_write(dev, H2M_INT_SRC, 0))
+        return -1;
+    mcu_request(dev, MCU_BOOT_SIGNAL, 0, 0, 0);
+    Sleep(1);
+
+    /* wait_bbp_ready: BBP0 must read back sane. */
+    {
+        UCHAR v = 0;
+        for (tries = 0; tries < 100; tries++) {
+            if (bbp_read(dev, 0, &v) == 0 && v != 0xff && v != 0x00)
+                break;
+            Sleep(1);
+        }
+        printf("[diag] BBP0=0x%02x after %d tries\n", v, tries);
+        if (tries == 100) {
+            fprintf(stderr, "BBP not ready\n");
+            return -1;
+        }
+    }
+
     for (i = 0; i < sizeof(bbp) / sizeof(bbp[0]); i++)
         if (bbp_write(dev, bbp[i].reg, bbp[i].val) != 0)
             return -1;
@@ -678,6 +1058,9 @@ static int enable_radio(dev_t *dev)
                 return -1;
         }
     }
+    if (config_ant(dev) != 0)
+        return -1;
+
     memcpy(&dw0, dev->mac, 4);
     dw1 = (uint32_t)dev->mac[4] | ((uint32_t)dev->mac[5] << 8) |
           0x00ff0000u;
@@ -686,9 +1069,20 @@ static int enable_radio(dev_t *dev)
         reg_write(dev, MAC_BSSID_DW0, 0xffffffff) ||
         reg_write(dev, MAC_BSSID_DW1, 0x0000ffff))
         return -1;
+
+    /* Enable TX, then WPDMA TX/RX DMA, then RX
+     * (Linux rt2800_enable_radio tail). WPDMA DMA was disabled
+     * during firmware load and never re-enabled in v0.3.2. */
     if (reg_update(dev, MAC_SYS_CTRL, 0x0c, 0x04) != 0)
         return -1;
     Sleep(1);
+    if (reg_read(dev, WPDMA_GLO_CFG, &reg) != 0)
+        return -1;
+    reg |= 0x01u /* ENABLE_TX_DMA */ | 0x04u /* ENABLE_RX_DMA */ |
+           0x40u /* TX_WRITEBACK_DONE */;
+    if (reg_write(dev, WPDMA_GLO_CFG, reg) != 0)
+        return -1;
+    printf("[diag] WPDMA_GLO_CFG=0x%08x\n", reg);
     if (reg_update(dev, MAC_SYS_CTRL, 0x0c, 0x0c) != 0)
         return -1;
     dev->radio_ready = 1;
@@ -696,7 +1090,7 @@ static int enable_radio(dev_t *dev)
     return 0;
 }
 
-/* ---------- passive scan display ---------- */
+/* ---------- active scan: probe TX + RX display ---------- */
 
 #define MAX_BSS 64
 static rt2870_bss_entry bss_list[MAX_BSS];
@@ -722,29 +1116,6 @@ static void record_bss(const rt2870_bss_entry *e, int rx_channel)
     }
 }
 
-/* Bulk-IN frames carry RXINFO(4) + RXWI(24) before the 802.11 frame
- * on rt2800; exact layout is unverified on this hardware, so try the
- * known offsets and fall back to a small search window. */
-static void scan_buffer(const uint8_t *buf, ULONG len, int rx_channel)
-{
-    static const int offsets[] = { 28, 32, 24, 4, 0 };
-    size_t k;
-    int off;
-    rt2870_bss_entry e;
-    for (k = 0; k < sizeof(offsets) / sizeof(offsets[0]); k++) {
-        off = offsets[k];
-        if (len > (ULONG)off &&
-            rt2870_parse_beacon(buf + off, len - off, &e) == 0) {
-            record_bss(&e, rx_channel);
-            return;
-        }
-    }
-    for (off = 0; off + 36 < (int)len && off < 64; off++)
-        if (rt2870_parse_beacon(buf + off, len - off, &e) == 0) {
-            record_bss(&e, rx_channel);
-            return;
-        }
-}
 
 static void print_bss(void)
 {
@@ -755,8 +1126,6 @@ static void print_bss(void)
         char ssid[RT2870_SSID_MAX + 1];
         memcpy(ssid, e->ssid, e->ssid_len);
         ssid[e->ssid_len] = 0;
-        /* SSIDs are attacker-controlled bytes: do not let control
-         * characters / escape sequences reach the console. */
         {
             int j;
             for (j = 0; j < e->ssid_len; j++)
@@ -774,14 +1143,41 @@ static void print_bss(void)
                e->pmf_capable ? "PMF-capable " : "",
                (!e->rsn_present && !e->privacy) ? "open" : "");
     }
-    printf("%d network(s) seen (passive scan; no probe TX yet)\n",
-           bss_count);
+    printf("%d network(s) seen\n", bss_count);
 }
 
-static int do_scan(dev_t *dev, int dwell_ms)
+/* Send one broadcast probe request on the current channel via the
+ * first bulk-OUT endpoint (AC_VO queue in Linux endpoint order). */
+static int send_probe(dev_t *dev)
+{
+    uint8_t frame[64], pkt[128];
+    size_t flen, plen;
+    ULONG sent = 0;
+    if (!dev->bulk_out) {
+        fprintf(stderr, "[diag] probe: no bulk OUT pipe\n");
+        return -1;
+    }
+    flen = rt2870_build_probe_req(frame, sizeof(frame), dev->mac,
+                                  NULL, 0, dev->probe_seq++);
+    plen = rt2870_build_tx_packet(pkt, sizeof(pkt), frame, flen);
+    if (!flen || !plen)
+        return -1;
+    if (!WinUsb_WritePipe(dev->usb, dev->bulk_out, pkt,
+                          (ULONG)plen, &sent, NULL)) {
+        print_winerr("[diag] probe WinUsb_WritePipe");
+        return -1;
+    }
+    printf("[diag] probe TX ch%d: %lu/%zu bytes on pipe 0x%02x\n",
+           dev->channel, (unsigned long)sent, plen, dev->bulk_out);
+    return sent == plen ? 0 : -1;
+}
+
+static int do_scan(dev_t *dev, int dwell_ms, int probe)
 {
     static uint8_t buf[65536];
     int channel;
+    unsigned long total_frames = 0, total_bytes = 0, total_timeouts = 0;
+    int dumped = 0;
     if (!dev->bulk_in) {
         fprintf(stderr, "no bulk IN pipe\n");
         return -1;
@@ -794,29 +1190,94 @@ static int do_scan(dev_t *dev, int dwell_ms)
     bss_count = 0;
     for (channel = 1; channel <= 13; channel++) {
         DWORD start;
+        unsigned long frames = 0, bytes = 0, timeouts = 0, bad = 0;
+        int probed_mid = 0;
         if (config_channel(dev, channel) != 0) {
             fprintf(stderr, "channel %d config failed\n", channel);
             return -1;
         }
-        printf("scanning ch %d (%d MHz)...\r", channel,
+        printf("scanning ch %d (%d MHz)...\n", channel,
                rt2870_channel_freq_mhz(channel));
         fflush(stdout);
+        if (probe)
+            (void)send_probe(dev);
         start = GetTickCount();
         while ((int)(GetTickCount() - start) < dwell_ms) {
             ULONG got = 0;
+            if (!probed_mid && probe &&
+                (int)(GetTickCount() - start) >= dwell_ms / 2) {
+                probed_mid = 1;
+                (void)send_probe(dev);
+            }
             if (WinUsb_ReadPipe(dev->usb, dev->bulk_in, buf,
                                 sizeof(buf), &got, NULL)) {
-                if (got)
-                    scan_buffer(buf, got, channel);
-            } else if (GetLastError() != ERROR_SEM_TIMEOUT) {
-                /* e.g. device removed: do not busy-loop for the
-                 * rest of the dwell and then report success. */
+                size_t off = 0;
+                if (!got)
+                    continue;
+                bytes += got;
+                while (off < got) {
+                    rt2870_rx_frame rf;
+                    rt2870_bss_entry e;
+                    if (rt2870_parse_rx_packet(buf + off, got - off,
+                                               &rf) != 0) {
+                        bad++;
+                        if (!dumped) {
+                            ULONG k;
+                            dumped = 1;
+                            printf("[diag] first unparsable RX "
+                                   "transfer %lu bytes:", got);
+                            for (k = 0; k < got && k < 48; k++)
+                                printf(" %02x", buf[k]);
+                            printf("\n");
+                        }
+                        break;
+                    }
+                    frames++;
+                    if (!dumped) {
+                        dumped = 1;
+                        printf("[diag] first RX frame: pkt_len=%u "
+                               "frame_len=%zu fc=0x%02x%02x "
+                               "rssi_raw=%u\n",
+                               rf.pkt_len, rf.frame_len,
+                               rf.frame_len > 1 ? rf.frame[1] : 0,
+                               rf.frame_len > 0 ? rf.frame[0] : 0,
+                               rf.rssi_raw);
+                    }
+                    if (rt2870_parse_beacon(rf.frame, rf.frame_len,
+                                            &e) == 0) {
+                        if (rf.rssi_raw)
+                            e.rssi_dbm = (int8_t)(-12 - dev->lna_gain -
+                                                  rf.rssi_raw);
+                        record_bss(&e, channel);
+                    }
+                    if (rf.consumed == 0)
+                        break;
+                    off += rf.consumed;
+                }
+            } else if (GetLastError() == ERROR_SEM_TIMEOUT) {
+                timeouts++;
+            } else {
                 print_winerr("WinUsb_ReadPipe");
                 return -1;
             }
         }
+        printf("[diag] ch%d: rx_frames=%lu rx_bytes=%lu "
+               "timeouts=%lu bad=%lu bss=%d\n",
+               channel, frames, bytes, timeouts, bad, bss_count);
+        total_frames += frames;
+        total_bytes += bytes;
+        total_timeouts += timeouts;
     }
-    printf("\n");
+    printf("[diag] scan total: rx_frames=%lu rx_bytes=%lu "
+           "timeouts=%lu\n", total_frames, total_bytes, total_timeouts);
+    {
+        uint32_t c0 = 0, c1 = 0, c2 = 0;
+        (void)reg_read(dev, RX_STA_CNT0, &c0);
+        (void)reg_read(dev, RX_STA_CNT1, &c1);
+        (void)reg_read(dev, RX_STA_CNT2, &c2);
+        printf("[diag] RX_STA_CNT0=0x%08x CNT1=0x%08x CNT2=0x%08x\n",
+               c0, c1, c2);
+    }
     print_bss();
     return 0;
 }
@@ -941,17 +1402,18 @@ static int do_wintun_check(int create)
 static void usage(void)
 {
     printf(
-"rt2870-usermode v0.3.2 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
+"rt2870-usermode v0.3.3 - WLI-UC-G300N (RT2870F) WinUSB prototype\n"
 "usage: rt2870-usermode.exe <command> [options]\n"
 "  list            list matching USB devices (VID_0411 PID_00E8)\n"
 "  info            open via WinUSB, show pipes/chip/EEPROM/MAC\n"
 "  init            info + firmware load + radio init\n"
-"  scan            init + passive scan ch1-13, list networks\n"
+"  scan            init + active scan ch1-13 (probe TX), list networks\n"
 "  wintun-check    check wintun.dll presence/version\n"
 "  wintun-create   create Wintun adapter briefly (admin)\n"
 "options:\n"
 "  --fw <path>     rt2870.bin path (default: beside exe, then .\\ )\n"
 "  --dwell <ms>    per-channel scan dwell (default 300)\n"
+"  --no-probe      passive scan only (no probe request TX)\n"
 "\n"
 "Prerequisite: bind the device to WinUSB (e.g. Zadig) first.\n"
 "Firmware rt2870.bin is not bundled; supply it separately.\n");
@@ -961,13 +1423,15 @@ int main(int argc, char **argv)
 {
     const char *cmd = argc > 1 ? argv[1] : "list";
     const char *fw_path = NULL;
-    int dwell = 300, i;
+    int dwell = 300, probe = 1, i;
     dev_t dev;
 
     SetConsoleOutputCP(CP_UTF8);
     for (i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--fw") == 0 && i + 1 < argc) {
             fw_path = argv[++i];
+        } else if (strcmp(argv[i], "--no-probe") == 0) {
+            probe = 0;
         } else if (strcmp(argv[i], "--dwell") == 0 && i + 1 < argc) {
             char *end = NULL;
             long v = strtol(argv[++i], &end, 10);
@@ -1044,7 +1508,7 @@ int main(int argc, char **argv)
         }
         free(fw);
     }
-    if (strcmp(cmd, "scan") == 0 && do_scan(&dev, dwell) != 0) {
+    if (strcmp(cmd, "scan") == 0 && do_scan(&dev, dwell, probe) != 0) {
         WinUsb_Free(dev.usb);
         CloseHandle(dev.file);
         return 1;
