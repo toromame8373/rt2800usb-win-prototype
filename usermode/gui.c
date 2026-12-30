@@ -58,7 +58,42 @@ static void update_buttons(void)
                                            : "LED Blink");
 }
 
-/* Reader thread: pipe -> log pane (via PostMessage). */
+static FILE *g_log_file;
+static char g_log_path[MAX_PATH];
+
+/* Open rt2870-gui.log beside the exe (append). */
+static void open_log_file(void)
+{
+    char exe[MAX_PATH];
+    DWORD len = GetModuleFileNameA(NULL, exe, sizeof(exe));
+    char *slash;
+    SYSTEMTIME st;
+    if (len == 0 || len >= sizeof(exe))
+        return;
+    slash = strrchr(exe, '\\');
+    if (!slash)
+        return;
+    slash[1] = 0;
+    snprintf(g_log_path, sizeof(g_log_path), "%srt2870-gui.log", exe);
+    g_log_file = fopen(g_log_path, "a");
+    if (!g_log_file) {
+        /* Fall back to current directory. */
+        snprintf(g_log_path, sizeof(g_log_path), "rt2870-gui.log");
+        g_log_file = fopen(g_log_path, "a");
+    }
+    if (g_log_file) {
+        GetLocalTime(&st);
+        fprintf(g_log_file,
+                "\n==== rt2870-gui start %04d-%02d-%02d %02d:%02d:%02d ====\n",
+                st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond);
+        fflush(g_log_file);
+    }
+}
+
+/* Reader thread: pipe -> log file + log pane (via PostMessage).
+ * The EDIT control only breaks lines on CRLF, while printf emits
+ * bare LF, so convert LF to CRLF for the pane (file keeps LF). */
 static DWORD WINAPI log_thread(LPVOID param)
 {
     int fd = (int)(intptr_t)param;
@@ -66,12 +101,23 @@ static DWORD WINAPI log_thread(LPVOID param)
     int n;
     while ((n = _read(fd, buf, sizeof(buf) - 1)) > 0) {
         char *copy;
+        int i, j;
         buf[n] = 0;
-        copy = malloc((size_t)n + 1);
+        if (g_log_file) {
+            fwrite(buf, 1, (size_t)n, g_log_file);
+            fflush(g_log_file);
+        }
+        copy = malloc((size_t)n * 2 + 1);
         if (!copy)
             break;
-        memcpy(copy, buf, (size_t)n + 1);
-        PostMessageA(g_hwnd, WM_APP_LOG, 0, (LPARAM)copy);
+        for (i = 0, j = 0; i < n; i++) {
+            if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r'))
+                copy[j++] = '\r';
+            copy[j++] = buf[i];
+        }
+        copy[j] = 0;
+        if (!PostMessageA(g_hwnd, WM_APP_LOG, 0, (LPARAM)copy))
+            free(copy);
     }
     return 0;
 }
@@ -276,9 +322,11 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
             ListView_InsertColumn(g_list, (int)i, &col);
         }
         g_log = CreateWindowA("EDIT", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
-            ES_READONLY | ES_AUTOVSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER |
+            ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
             10, 312, 640, 180, hwnd, (HMENU)IDC_LOG, NULL, NULL);
+        /* Default EDIT limit (~32K) silently drops later log text. */
+        SendMessageA(g_log, EM_SETLIMITTEXT, 0, 0);
         update_buttons();
         return 0;
     }
@@ -337,6 +385,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
         int len = GetWindowTextLengthA(g_log);
         SendMessageA(g_log, EM_SETSEL, len, len);
         SendMessageA(g_log, EM_REPLACESEL, FALSE, (LPARAM)text);
+        SendMessageA(g_log, EM_SCROLLCARET, 0, 0);
         free(text);
         return 0;
     }
@@ -346,10 +395,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg,
         if (job == 1) {
             g_initialized = (rc == 0);
             set_status(rc == 0 ? "Initialized. Ready to scan / LED."
-                               : "Init failed. See log.");
+                               : "Init failed. See log pane / rt2870-gui.log.");
         } else if (job == 3) {
             set_status(rc == 0 ? "Disconnected (was connected)."
-                               : "Connect failed. See log.");
+                               : "Connect failed. See log pane / rt2870-gui.log.");
         } else {
             fill_list();
             {
@@ -384,13 +433,18 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev,
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassA(&wc);
     g_hwnd = CreateWindowA("Rt2870Gui",
-        "RT2870 WinUSB GUI v0.4.0",
+        "RT2870 WinUSB GUI v0.4.1",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         680, 545, NULL, NULL, inst, NULL);
     if (!g_hwnd)
         return 1;
+    open_log_file();
     redirect_stdio_to_log();
-    printf("rt2870-gui v0.4.0\n");
+    printf("rt2870-gui v0.4.1\n");
+    if (g_log_file)
+        printf("log file: %s\n", g_log_path);
+    else
+        printf("log file: could not open rt2870-gui.log\n");
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
