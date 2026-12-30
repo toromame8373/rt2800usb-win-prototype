@@ -47,6 +47,8 @@
 #define H2M_MAILBOX_STATUS 0x701c
 #define RX_FILTER_CFG     0x1400
 #define EFUSE_CTRL        0x0580
+#define USB_DMA_CFG       0x02a0
+#define WPDMA_GLO_CFG     0x0208
 
 #define MAC_SYS_CTRL_ENABLE_TX 0x04
 #define MAC_SYS_CTRL_ENABLE_RX 0x08
@@ -239,8 +241,9 @@ static NTSTATUS InitMacRegisters(DEVICE_CONTEXT *ctx)
      * Full table must be reconciled with the source before use. */
     static const struct { USHORT addr; ULONG val; } regs[] = {
         { MAC_SYS_CTRL, 0x00000000 },
-        { RX_FILTER_CFG, 0x00077f97 }, /* drop CRC/PHY/ver/dup/ctrl;
-                                          keep other-BSS + broadcast */
+        { RX_FILTER_CFG, 0x0001bf93 }, /* monitoring filter: accept
+                                          broadcast/multicast/not-to-me;
+                                          drop CRC/PHY/ver/dup/ctrl */
     };
     ULONG i;
     for (i = 0; i < ARRAYSIZE(regs); i++) {
@@ -253,10 +256,15 @@ static NTSTATUS InitMacRegisters(DEVICE_CONTEXT *ctx)
 
 static NTSTATUS InitBbp(DEVICE_CONTEXT *ctx)
 {
-    static const struct { UCHAR reg; UCHAR val; } bbp[] = {
-        { 65, 0x2c }, { 66, 0x38 }, { 69, 0x12 }, { 73, 0x10 },
+    /* rt2800_init_bbp_28xx; rev >= RT2860D (0x0101) differs */
+    BOOLEAN revD = ctx->Revision >= 0x0101;
+    const struct { UCHAR reg; UCHAR val; } bbp[] = {
+        { 65, 0x2c }, { 66, 0x38 },
+        { 69, (UCHAR)(revD ? 0x16 : 0x12) },
+        { 73, (UCHAR)(revD ? 0x12 : 0x10) },
         { 70, 0x0a }, { 81, 0x37 }, { 82, 0x62 }, { 83, 0x6a },
-        { 84, 0x99 }, { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
+        { 84, (UCHAR)(revD ? 0x19 : 0x99) },
+        { 86, 0x00 }, { 91, 0x04 }, { 92, 0x00 },
         { 103, 0x00 }, { 105, 0x05 }, { 106, 0x35 },
     };
     ULONG i;
@@ -353,7 +361,14 @@ static NTSTATUS ConfigChannel(DEVICE_CONTEXT *ctx, UCHAR channel)
 
 static NTSTATUS EnableRadio(DEVICE_CONTEXT *ctx)
 {
-    NTSTATUS st = InitMacRegisters(ctx);
+    /* rt2800usb_enable_radio(): USB bulk DMA enable. Without
+     * RX_BULK_EN/TX_BULK_EN no frame moves over bulk pipes. */
+    NTSTATUS st = RegWrite32(ctx, USB_DMA_CFG,
+                             128 | (0xffu << 8) |
+                             0x00400000 | 0x00800000);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = InitMacRegisters(ctx);
     if (!NT_SUCCESS(st))
         return st;
     st = InitBbp(ctx);
@@ -368,6 +383,11 @@ static NTSTATUS EnableRadio(DEVICE_CONTEXT *ctx)
     if (!NT_SUCCESS(st))
         return st;
     DelayUs(50);
+    /* WPDMA TX/RX DMA enable (disabled during firmware load) */
+    st = RegUpdate32(ctx, WPDMA_GLO_CFG, 0x01 | 0x04 | 0x40,
+                     0x01 | 0x04 | 0x40);
+    if (!NT_SUCCESS(st))
+        return st;
     st = RegUpdate32(ctx, MAC_SYS_CTRL,
                      MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX,
                      MAC_SYS_CTRL_ENABLE_TX | MAC_SYS_CTRL_ENABLE_RX);
