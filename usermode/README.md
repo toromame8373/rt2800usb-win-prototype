@@ -1,4 +1,4 @@
-# WinUSB ユーザーモード + Wintun 方式 (v0.3.5 試作)
+# WinUSB ユーザーモード + Wintun 方式 (v0.4.0 試作)
 
 カーネルドライバ (`../driver/`) はテスト署名モードが要るため、
 署名済み部品を借りる方式の試作です。
@@ -9,28 +9,48 @@
 ## できること (試作範囲)
 
 - USB 列挙、チップ ID、EEPROM/MAC 読み出し
-- ファームウェアロード (rt2870.bin は同梱なし、利用者が供給)
+- ファームウェアロード (rt2870.bin はリリース zip に同梱)
 - MAC/BBP/RF 初期化、チャネル設定
 - アクティブスキャン表示 (プローブ送信 + ビーコン/プローブ応答解析、WPA2-PSK/WPA3-SAE/PMF 判定)
-- Wintun アダプタ生成・セッションの骨格
+- **接続**: WPA3-SAE (group 19, Hunting-and-Pecking) / WPA2-PSK / オープン、
+  認証・アソシエーション・4-way handshake・グループ鍵更新、
+  PMF (BIP 検証、SA Query、保護 deauth)、ソフトウェア CCMP データ送受信
+- **DHCP** クライアント、ゲートウェイ ARP/ping、DNS クエリでの疎通確認
+- GUI: スキャン一覧から選択して接続/切断、LED 点灯/消灯/点滅
+  (接続中は LED 常灯、切断で消灯)
+- Wintun アダプタ生成・セッションの骨格 (転送は未実装)
 
-未実装: 接続 (MLME/SAE)、鍵、データパス転送。
-つまり現時点では「アダプタとして見える」ところまでで、通信はできません。
+未実装: Wintun 経由の Windows ネットワーク統合 (接続は本アプリ内のみ)、
+SAE Hash-to-Element (H2E)、HT (802.11n) レート、ローミング。
+接続・DHCP・疎通は実機未確認です (スキャンは実機確認済み)。
 
 ## 手順
 
 1. WLI-UC-G300N を挿し、Zadig 等で対象デバイスのドライバを
    **WinUSB** に差し替える (このデバイスだけ。戻す場合は
    デバイスマネージャーでドライバを削除して再認識)。
-2. `rt2870.bin` (linux-firmware 収録、再配布可・改変不可) を
-   exe の隣に置く。
+2. `rt2870.bin` (linux-firmware 収録、再配布可・改変不可) は
+   リリース zip に同梱済みです。ソースからビルドした場合は
+   exe の隣に置いてください。
 3. 実行:
 
 ```powershell
 .\rt2870-usermode.exe list
 .\rt2870-usermode.exe info
 .\rt2870-usermode.exe scan
+.\rt2870-usermode.exe connect <SSID> <パスワード>
+.\rt2870-usermode.exe connect <SSID> <パスワード> --hold 0
+.\rt2870-usermode.exe led on
+.\rt2870-usermode.exe led off
+.\rt2870-usermode.exe led blink
 ```
+
+`connect` はスキャンして SSID を探し、SAE が使えれば WPA3-SAE、
+駄目なら WPA2-PSK を試します (`--sae` / `--wpa2` で固定、
+`--bssid` で AP 指定)。接続後 DHCP で IP を取り、ゲートウェイ
+ping と DNS クエリで疎通を確認して、既定 60 秒接続を保持します
+(`--hold 0` は Ctrl+C まで)。GUI (`rt2870-gui.exe`) では
+Init → Scan → 一覧で選択 → パスワード入力 → Connect です。
 
 4. Wintun: https://www.wintun.net/ から `wintun.dll` (amd64) を
    exe の隣に置く (同梱していません)。
@@ -52,7 +72,9 @@ make -C usermode        # mingw-w64 クロスビルド
 
 ## 注意
 
-- 実機未確認 (WinUSB 経由のレジスタ R/W、bulk IN の RX レイアウト)。
+- スキャンは実機確認済み (v0.3.5、3 ネットワーク検出)。
+  接続以降 (認証/4-way/DHCP) は実機未確認。失敗時は `[conn]` /
+  `[diag]` ログをそのまま貼ってください。
 - WinUSB 差し替え中は通常の無線 LAN としては使えません。
 - ライセンス: 本コードは GPL-3.0-or-later。rt2870.bin と
   wintun.dll は各ライセンスに従い、ここには含めていません。
@@ -176,19 +198,29 @@ wIndex=アドレス) 自体は正しく、順序が誤っていた:
   ダメなら診断カウンタ取得のため scan を続行する。
 - カーネル側も InitMacRegisters → USB_DMA_CFG の順序に修正。
 
-## v0.3.5 修正 (実機 v0.3.4: USB_DMA_CFG stall 後、全制御転送 error 22)
+## v0.3.5 修正 (実機 scan 成功) と LED 修正
 
-- halt 解除: `WinUsb_ResetPipe(0)` は bulk/interrupt パイプ用で、
-  制御パイプの halt は解除できていなかった。再試行のたびに
-  ResetPipe → 標準 `CLEAR_FEATURE(ENDPOINT_HALT)` (EP0) →
-  `WinUsb_Free`/`WinUsb_Initialize` 再オープン、と段階を上げる。
-  WinUSB にデバイスリセット API は無い (PnP 再列挙が必要)。
-- USB_DMA_CFG の値: RX_BULK_AGG_LIMIT が Linux と違っていた。
-  Linux は `((rx_limit 128 * DATA_FRAME_SIZE 2432)/1024)-3 = 45`、
-  v0.3.4 は 3840 で計算して 221 だった。45 に修正し、書き込みを
-  base フィールド → bulk 有効化ビットの2段に分けて、どちらで
-  stall するか分かるようにした。
-- ログ抑制: 失敗は再試行ごとに1行出していたのを、リクエスト
-  ごとに要約1行に変更。error 22 が続く場合は control_dead を
-  ラッチして以後の制御転送を即失敗させ、早期に終了する
-  (デバイスを挿し直して再実行)。
+- USB_DMA_CFG の RX_BULK_AGG_LIMIT を Linux 式の 45 に修正
+  (v0.3.4 は 221 で PBF 予算超過、書き込みが stall していた)。
+  書き込みを base → bulk 有効化の 2 段に分割。
+- 制御パイプ halt 解除を段階化 (ResetPipe → CLEAR_FEATURE →
+  インターフェース再オープン)。解除できない場合はラッチして
+  error 22 の大量出力を止め、挿し直し案内を出す。
+- LED: 「オンにすると点滅し、オフにできない」不具合を修正。
+  従来は Linux の ASSOC モード値 (on=0x60) を送っており、MCU が
+  通信アクティビティで点滅させていた。RADIO 値 (on=0x20/off=0x00)
+  と LED_CFG 色モード (3=常灯/0=消灯) で常灯/消灯に固定。
+  接続中は LED 常灯、切断で消灯。
+
+## v0.4.0 接続機能
+
+- 認証 (オープン / SAE)、アソシエーション、4-way handshake
+  (MIC・KDE 復号・GTK/IGTK 設置)、グループ鍵更新を実装。
+  暗号は自前実装 (`crypto.h`: SHA-1/256、HMAC、PBKDF2、AES、
+  鍵アンラップ、CCMP、CMAC / `sae.h`: P-256、SAE) で、
+  host-test の既知ベクタ + SAE 両者シミュレーションで検証済み。
+- データはソフトウェア CCMP (WCID 0xff、ハードウェア鍵なし)。
+- PMF: BIP 検証 (ブロードキャスト deauth/disassoc)、SA Query
+  応答、保護 deauth 送信。
+- DHCP、ARP、ICMP ping、DNS クエリ、保持中の ARP/ICMP 応答。
+- GUI にパスワード欄と Connect/Disconnect を追加。
