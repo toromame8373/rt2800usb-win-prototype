@@ -87,6 +87,49 @@ int main(void)
     assert(memcmp(probe + 26, "abc", 3) == 0);
     assert(rt2870_build_probe_req(probe, 10, mac, NULL, 0, 0) == 0);
 
+
+    /* TX packet framing: TXINFO + TXWI + probe + pads */
+    {
+        uint8_t pkt[256];
+        size_t plen = rt2870_build_probe_req(probe, sizeof(probe), mac,
+                                             NULL, 0, 0);
+        size_t total = rt2870_build_tx_packet(pkt, sizeof(pkt),
+                                              probe, plen);
+        uint32_t txinfo, txwi1;
+        assert(total == ((4 + 16 + plen + 3) & ~(size_t)3) + 4);
+        txinfo = rt2870_get_le32(pkt);
+        assert((txinfo & 0xffff) == total - 4 - 4);
+        assert(txinfo & 0x01000000u);            /* WIV */
+        assert(((txinfo >> 25) & 0x3) == 2);     /* QSEL */
+        txwi1 = rt2870_get_le32(pkt + 8);
+        assert(txwi1 & 0x2);                     /* NSEQ */
+        assert(((txwi1 >> 8) & 0xff) == 0xff);   /* WCID */
+        assert(((txwi1 >> 16) & 0x0fff) == plen);
+        assert(memcmp(pkt + 20, probe, plen) == 0);
+        assert(rt2870_build_tx_packet(pkt, 10, probe, plen) == 0);
+    }
+
+    /* RX packet parsing: RXINFO + RXWI(16) + beacon + pad + RXD */
+    {
+        uint8_t rx[512];
+        rt2870_rx_frame rf;
+        size_t blen = build_beacon(frame, "rx-ap", 1, 0);
+        size_t pkt_len = 16 + ((blen + 3) & ~(size_t)3);
+        memset(rx, 0, sizeof(rx));
+        rt2870_put_le32(rx, (uint32_t)pkt_len);          /* RXINFO */
+        rt2870_put_le32(rx + 4, (uint32_t)blen << 16);   /* RXWI W0 */
+        rx[4 + 8] = 40;                                  /* RSSI0 */
+        memcpy(rx + 20, frame, blen);
+        assert(rt2870_parse_rx_packet(rx, 4 + pkt_len + 4, &rf) == 0);
+        assert(rf.frame == rx + 20 && rf.frame_len == blen);
+        assert(rf.rssi_raw == 40);
+        assert(rt2870_parse_beacon(rf.frame, rf.frame_len, &e) == 0);
+        assert(e.ssid_len == 5 && memcmp(e.ssid, "rx-ap", 5) == 0);
+        assert(rt2870_parse_rx_packet(rx, 10, &rf) != 0);
+        rt2870_put_le32(rx, 0);                          /* bad pkt_len */
+        assert(rt2870_parse_rx_packet(rx, sizeof(rx), &rf) != 0);
+    }
+
     puts("scan_logic: all tests passed");
     return 0;
 }
