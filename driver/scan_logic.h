@@ -9,7 +9,7 @@
 #ifndef RT2870_SCAN_LOGIC_H
 #define RT2870_SCAN_LOGIC_H
 
-#ifdef _KERNEL_MODE
+#ifdef RT2870_KERNEL
 /* Kernel build: ntddk.h already included by the .c file. */
 typedef unsigned char uint8_t;
 typedef signed char int8_t;
