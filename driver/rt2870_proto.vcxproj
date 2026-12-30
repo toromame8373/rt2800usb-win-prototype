@@ -68,7 +68,7 @@
     <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
     <ClCompile>
       <AdditionalIncludeDirectories>$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;NETADAPTER_VERSION_MAJOR=2;NETADAPTER_VERSION_MINOR=5;KMDF_VERSION_MAJOR=1;KMDF_VERSION_MINOR=33;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;RT2870_KERNEL=1;WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;NETADAPTER_VERSION_MAJOR=2;NETADAPTER_VERSION_MINOR=5;KMDF_VERSION_MAJOR=1;KMDF_VERSION_MINOR=33;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -79,7 +79,7 @@
     <DriverSign><FileDigestAlgorithm>sha256</FileDigestAlgorithm></DriverSign>
     <ClCompile>
       <AdditionalIncludeDirectories>$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;NETADAPTER_VERSION_MAJOR=2;NETADAPTER_VERSION_MINOR=5;KMDF_VERSION_MAJOR=1;KMDF_VERSION_MINOR=33;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;RT2870_KERNEL=1;WIFI_VERSION_MAJOR=1;WIFI_VERSION_MINOR=2;NETADAPTER_VERSION_MAJOR=2;NETADAPTER_VERSION_MINOR=5;KMDF_VERSION_MAJOR=1;KMDF_VERSION_MINOR=33;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <AdditionalDependencies>$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies>
